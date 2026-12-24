@@ -211,14 +211,41 @@ profile builds on ESPHome 2026.3.2. The host tests exercise its services individ
 
 ## Use it from Windows (usbip-win2)
 
-1. Install [usbip-win2](https://github.com/vadimgrn/usbip-win2) (signed
-   installer from its Releases page). It includes a GUI and the `usbip` CLI.
+The Windows client is [usbip-win2](https://github.com/vadimgrn/usbip-win2)
+(BSD-2-Clause). Signed installers for both architectures are bundled in
+[`tools/windows/`](tools/windows) so you don't need to hunt for them:
+
+- `USBip-0.9.8.1-x64.exe` (Intel/AMD 64-bit)
+- `USBip-0.9.8.1-arm64.exe` (Windows on ARM64)
+- `LICENSE-usbip-win2.txt`, `SHA256SUMS.txt`
+
+**One-click setup:** in an elevated PowerShell (Run as Administrator), run:
+
+```powershell
+.\tools\windows\install-and-attach.ps1 -Server 192.168.18.60
+```
+
+Use your board's IP address or `airusb-XXXXXX.local`. The script verifies the
+installer checksums, installs usbip-win2 silently, lists the exported device,
+attaches bus `1-1`, and stashes port 1 so the printer reconnects automatically
+after a reboot.
+
+**Manual steps** (also from an elevated terminal, since attaching installs a
+kernel driver):
+
+1. Run the matching installer in `tools/windows/` (or the signed installer from
+   usbip-win2's Releases page). It installs the `usbip` CLI under
+   `C:\Program Files\USBip\` and a GUI.
 2. List the devices on the board:
-   `usbip list -r airusb-XXXXXX.local` (or use the board's IP address).
+   `usbip list -r airusb-XXXXXX.local` (or the board's IP address).
 3. Attach the device (the bus ID is normally `1-1`):
    `usbip attach -r airusb-XXXXXX.local -b 1-1`
 4. Windows detects the printer and installs its driver as if it were plugged in.
-   Detach with `usbip detach -p <port>` (see `usbip port`).
+   Check with `usbip port` and `Get-Printer`. To reconnect automatically after a
+   reboot, run `usbip port --stash 1`; detach with `usbip detach -p <port>`.
+
+Only one PC can use the board at a time. If a job hangs, check `usbip port`,
+detach and re-attach, or power-cycle the USB-A port from the board's web page.
 
 ## Use it from Linux
 
