@@ -90,6 +90,7 @@ jobs:
           IMAGE="ghcr.io/esphome/esphome:${{ needs.prepare.outputs.version }}"
           docker pull "$IMAGE"
           docker run --rm \
+            --entrypoint "" \
             --workdir /github/workspace \
             -v "$PWD":/github/workspace \
             -e PLATFORMIO_GLOBALLIB_DIR= \
