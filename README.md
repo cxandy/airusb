@@ -247,6 +247,27 @@ kernel driver):
 Only one PC can use the board at a time. If a job hangs, check `usbip port`,
 detach and re-attach, or power-cycle the USB-A port from the board's web page.
 
+### Print from iPhone / iPad (AirPrint via the Windows PC)
+
+iOS has no USB/IP client, and the firmware's optional AirPrint profile only
+supports Epson ESC/P-R printers. For any other USB printer (e.g. a Brother
+MFC-7420 with a host-based driver), a small AirPrint bridge in
+[`tools/windows/`](tools/windows) lets the iPhone print through the PC's
+installed printer driver:
+
+```powershell
+.\tools\windows\start-airprint-bridge.ps1
+```
+
+Run it as Administrator while the printer is attached via usbip-win2. It shares
+the printer over SMB, opens TCP 631 on Private networks, installs its Python
+dependencies (`PyMuPDF`, `Pillow`, `pywin32`, `zeroconf`), and starts
+`airprint-bridge.py`: an IPP server that advertises `_ipp._tcp` over mDNS,
+receives PDFs from iOS, renders them, and sends them to Windows GDI. The iPhone
+then sees **`AirUSB Brother MFC-7420`** in the native print dialog like any
+other AirPrint printer. Keep the PC and the iPhone on the same LAN, with the
+AirUSB board attached.
+
 ## Use it from Linux
 
 The [Linux connector](scripts/usbip-connect.sh) finds AirUSB boards via
