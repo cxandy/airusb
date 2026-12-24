@@ -1,0 +1,4 @@
+PyMuPDF>=1.24
+Pillow>=10.0
+pywin32>=306
+zeroconf>=0.130
