@@ -22,9 +22,9 @@ on:
           - airusb-airplay.yaml
           - airusb-apple.yaml
       esphome_version:
-        description: "ESPHome version (e.g. 2026.6.3 or latest)"
+        description: "ESPHome version"
         required: false
-        default: latest
+        default: "2026.6.5"
   release:
     types: [published]
 
@@ -50,7 +50,7 @@ jobs:
           else
             echo "configs=$ALL" >> "$GITHUB_OUTPUT"
           fi
-          echo "version=${VERSION:-latest}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION:-2026.6.5}" >> "$GITHUB_OUTPUT"
 
   build:
     needs: prepare
@@ -82,24 +82,84 @@ jobs:
               yaml.safe_dump(data, f, sort_keys=False, allow_unicode=True)
           PY
 
-      - name: Compile firmware with ESPHome
-        id: esphome
-        uses: esphome/build-action@v7.3.0
+      - name: Compile firmware
+        id: compile
+        shell: bash
+        run: |
+          set -o pipefail
+          IMAGE="ghcr.io/esphome/esphome:${{ needs.prepare.outputs.version }}"
+          docker pull "$IMAGE"
+          docker run --rm \
+            --workdir /github/workspace \
+            -v "$PWD":/github/workspace \
+            -e PLATFORMIO_GLOBALLIB_DIR= \
+            "$IMAGE" \
+            sh -c 'esphome compile "$1" && esphome idedata "$1" > idedata.json && esphome config "$1" > config_dump.yaml' \
+            _ "${{ matrix.config }}" 2>&1 | tee build.log
+
+      - name: Show compile failure
+        if: failure()
+        run: |
+          echo "### Compile failed: ${{ matrix.config }}" >> "$GITHUB_STEP_SUMMARY"
+          echo '' >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          tail -n 80 build.log >> "$GITHUB_STEP_SUMMARY" || true
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload compile log
+        if: always()
+        uses: actions/upload-artifact@v4
         with:
-          yaml-file: ${{ matrix.config }}
-          version: ${{ needs.prepare.outputs.version }}
-          complete-manifest: true
+          name: build-log-${{ matrix.config }}
+          path: build.log
+          if-no-files-found: ignore
+          retention-days: 14
 
       - name: Collect firmware files
         id: pack
-        env:
-          BUILD_NAME: ${{ steps.esphome.outputs.name }}
-          PROFILE: ${{ matrix.config }}
         run: |
-          mkdir -p out
-          cp -v "$BUILD_NAME"/*.bin out/
-          cp -v "$BUILD_NAME"/manifest.json "out/${PROFILE%.yaml}-manifest.json"
-          echo "profile_name=${PROFILE%.yaml}" >> "$GITHUB_OUTPUT"
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import shutil
+          from pathlib import Path
+          import yaml
+
+          cfg = yaml.safe_load(Path("config_dump.yaml").read_text())
+          name = cfg["esphome"]["name"] + "-" + cfg["esp32"]["variant"].lower()
+          idedata = json.loads(Path("idedata.json").read_text())
+          src = Path(idedata["prog_path"]).parent
+          out = Path("out")
+          out.mkdir(exist_ok=True)
+
+          factory = out / f"{name}.factory.bin"
+          ota = out / f"{name}.ota.bin"
+          shutil.copyfile(src / "firmware.factory.bin", factory)
+          shutil.copyfile(src / "firmware.ota.bin", ota)
+
+          def digest(path):
+              data = path.read_bytes()
+              return hashlib.md5(data).hexdigest(), hashlib.sha256(data).hexdigest()
+
+          omd5, osha = digest(ota)
+          fmd5, fsha = digest(factory)
+          manifest = {
+              "name": cfg["esphome"].get("friendly_name") or cfg["esphome"]["name"],
+              "version": "${{ needs.prepare.outputs.version }}",
+              "home_assistant_domain": "esphome",
+              "new_install_prompt_erase": False,
+              "builds": [{
+                  "chipFamily": "ESP32-S3",
+                  "ota": {"path": ota.name, "md5": omd5, "sha256": osha},
+                  "parts": [{"path": factory.name, "offset": 0, "md5": fmd5, "sha256": fsha}],
+              }],
+          }
+          (out / "${{ matrix.config }}".replace(".yaml", "-manifest.json")).write_text(
+              json.dumps(manifest, indent=2), encoding="utf-8"
+          )
+          print("Packed firmware:", name)
+          PY
+          echo "profile_name=${{ matrix.config }}" >> "$GITHUB_OUTPUT"
 
       - name: Upload firmware artifact
         uses: actions/upload-artifact@v4
@@ -123,6 +183,7 @@ jobs:
       - name: Download firmware artifacts
         uses: actions/download-artifact@v4
         with:
+          pattern: airusb-*
           path: dist
           merge-multiple: true
 
