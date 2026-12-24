@@ -1,0 +1,148 @@
+name: Build AirUSB Firmware
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "airusb*.yaml"
+      - "components/**"
+      - ".github/workflows/build-firmware.yml"
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: "Firmware profile to build"
+        type: choice
+        required: true
+        default: all
+        options:
+          - all
+          - airusb.yaml
+          - airusb-supermini.yaml
+          - airusb-airprint.yaml
+          - airusb-airplay.yaml
+          - airusb-apple.yaml
+      esphome_version:
+        description: "ESPHome version (e.g. 2026.6.3 or latest)"
+        required: false
+        default: latest
+  release:
+    types: [published]
+
+permissions:
+  contents: write
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      configs: ${{ steps.set.outputs.configs }}
+      version: ${{ steps.set.outputs.version }}
+    steps:
+      - id: set
+        env:
+          PROFILE: ${{ inputs.profile }}
+          VERSION: ${{ inputs.esphome_version }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          ALL='["airusb.yaml","airusb-supermini.yaml","airusb-airprint.yaml","airusb-airplay.yaml","airusb-apple.yaml"]'
+          if [ "$EVENT" = "workflow_dispatch" ] && [ -n "$PROFILE" ] && [ "$PROFILE" != "all" ]; then
+            python3 -c 'import json, os; print("configs=" + json.dumps([os.environ["PROFILE"]]))' >> "$GITHUB_OUTPUT"
+          else
+            echo "configs=$ALL" >> "$GITHUB_OUTPUT"
+          fi
+          echo "version=${VERSION:-latest}" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: prepare
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        config: ${{ fromJSON(needs.prepare.outputs.configs) }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Generate secrets.yaml
+        env:
+          WIFI_SSID: ${{ secrets.WIFI_SSID }}
+          WIFI_PASSWORD: ${{ secrets.WIFI_PASSWORD }}
+          OTA_PASSWORD: ${{ secrets.OTA_PASSWORD }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import yaml
+
+          data = {
+              "wifi_ssid": os.environ.get("WIFI_SSID") or "YOUR_WIFI_SSID",
+              "wifi_password": os.environ.get("WIFI_PASSWORD") or "YOUR_WIFI_PASSWORD",
+              "ota_password": os.environ.get("OTA_PASSWORD") or "change-me-ota-password",
+          }
+          with open("secrets.yaml", "w", encoding="utf-8") as f:
+              yaml.safe_dump(data, f, sort_keys=False, allow_unicode=True)
+          PY
+
+      - name: Compile firmware with ESPHome
+        id: esphome
+        uses: esphome/build-action@v7.3.0
+        with:
+          yaml-file: ${{ matrix.config }}
+          version: ${{ needs.prepare.outputs.version }}
+          complete-manifest: true
+
+      - name: Collect firmware files
+        id: pack
+        env:
+          BUILD_NAME: ${{ steps.esphome.outputs.name }}
+          PROFILE: ${{ matrix.config }}
+        run: |
+          mkdir -p out
+          cp -v "$BUILD_NAME"/*.bin out/
+          cp -v "$BUILD_NAME"/manifest.json "out/${PROFILE%.yaml}-manifest.json"
+          echo "profile_name=${PROFILE%.yaml}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload firmware artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: airusb-${{ steps.pack.outputs.profile_name }}
+          path: out/*
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Attach to release
+        if: github.event_name == 'release'
+        uses: softprops/action-gh-release@v2
+        with:
+          files: out/*
+
+  publish-latest:
+    needs: build
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download firmware artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Publish firmware-latest release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: firmware-latest
+          name: AirUSB Firmware (latest build)
+          body: |
+            Automatically built from `${{ github.ref_name }}` by GitHub Actions.
+
+            - `airusb-esp32s3.factory.bin` / `airusb-esp32s3.ota.bin`: standard ESP32-S3 N16R8 (octal PSRAM)
+            - `airusb-supermini-esp32s3.factory.bin` / `.ota.bin`: ESP32-S3 Super Mini (4 MB flash, quad PSRAM)
+            - `airusb-airprint-esp32s3.*`: AirPrint profile
+            - `airusb-airplay-esp32s3.*`: AirPlay 1 profile
+            - `airusb-apple-esp32s3.*`: AirPrint + AirPlay profile
+            - `*-manifest.json`: ESP Web Tools manifests
+
+            Wi-Fi and OTA credentials come from repository secrets (`WIFI_SSID`, `WIFI_PASSWORD`, `OTA_PASSWORD`);
+            if unset, the build uses placeholder values from `secrets.example.yaml`.
+          prerelease: true
+          make_latest: false
+          files: dist/*
