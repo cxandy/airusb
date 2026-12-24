@@ -30,7 +30,7 @@ if ($profile -and $profile.NetworkCategory -eq 'Public') {
 
 if (-not $NoShare) {
     Write-Host "Sharing '$Printer' as \\$env:COMPUTERNAME\$ShareName ..."
-    Set-Printer -Name $Printer -Shared -ShareName $ShareName
+    Set-Printer -Name $Printer -Shared $true -ShareName $ShareName
 }
 
 $ruleName = "AirUSB AirPrint (IPP $Port)"
