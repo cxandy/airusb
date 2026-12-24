@@ -97,27 +97,49 @@ at any unused pin.
 
 ## Build and flash
 
-You need [ESPHome](https://esphome.io) 2026.3 or newer (`pip install esphome`).
+No `secrets.yaml` is needed: the firmware contains no personal Wi-Fi or OTA
+password. Wi-Fi is configured on the device after flashing (see below), so the
+same image works for everyone and can be built by GitHub Actions.
+
+You can either download a ready-made image from
+[firmware-latest](https://github.com/cxandy/airusb/releases/tag/firmware-latest)
+(flash `*.factory.bin` at offset 0 with `esptool.py`, e.g. via ESP Web Tools
+using the `*-manifest.json` files), or build locally with
+[ESPHome](https://esphome.io) 2026.3 or newer (`pip install esphome`):
 
 ```sh
-cp secrets.example.yaml secrets.yaml   # then edit: Wi-Fi name/password, OTA password
 esphome run airusb.yaml                # first time: over USB, on the UART port
 ```
 
 Later updates can go over Wi-Fi (`esphome run airusb.yaml` and choose the
-network target). The first flash has to be over serial, because the
-configuration uses QIO flash at 80 MHz, which needs a new bootloader.
+network target, or upload `*.ota.bin` through the board's web page). The first
+flash has to be over serial, because the configuration uses QIO flash at 80 MHz,
+which needs a new bootloader.
+
+### First-boot Wi-Fi setup
+
+With no saved network, the board starts an open **`AirUSB Setup`** access point
+and a captive portal. Connect your phone or PC to that AP; the setup page opens
+automatically (or visit `http://192.168.4.1/`). Pick your 2.4 GHz network and
+enter its password — the credentials are stored on the board, and it reboots
+into normal operation. To change networks later, use the Wi-Fi settings on the
+board's web page (`http://airusb-XXXXXX.local/`).
 
 When the board is online, it appears as `airusb-XXXXXX.local`, where XXXXXX is
 the end of its MAC address. Open `http://airusb-XXXXXX.local/` for the
 ESPHome status page (uptime, Wi-Fi signal, restart, USB port power).
 
+GitHub Actions builds the generic firmware on every push to `main`, publishes
+`firmware-latest`, and on `vX.Y.Z` tags creates a versioned release with
+`manifest.json` (an index of the OTA images). OTA has no password; use it only
+on a trusted LAN, as noted in [Limitations](#limitations).
+
 ## AirPrint and AirPlay (experimental)
 
 These optional builds run the receiver directly on the ESP32-S3. Use an
 N16R8 board with 8 MB of PSRAM and a trusted local network with multicast
-discovery enabled. Prepare `secrets.yaml` as in [Build and flash](#build-and-flash),
-then use the desired profile in place of `airusb.yaml`.
+discovery enabled, then use the desired profile in place of `airusb.yaml`
+(and configure Wi-Fi on first boot as described above).
 
 | Profile | What to plug in | What to expect |
 |---|---|---|
