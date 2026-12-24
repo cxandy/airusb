@@ -129,16 +129,22 @@ jobs:
           yaml.SafeLoader.add_constructor("!secret", lambda loader, node: loader.construct_scalar(node))
           cfg = yaml.safe_load(Path("config_dump.yaml").read_text())
           name = cfg["esphome"]["name"] + "-" + cfg["esp32"]["variant"].lower()
-          idedata = json.loads(Path("idedata.json").read_text())
-          prog = idedata.get("prog_path")
-          src = Path(prog).parent if prog else next(Path(".esphome/build").glob("**/firmware.factory.bin")).parent
+          ota_src = next(Path(".esphome/build").glob("**/firmware.ota.bin"))
+          factory_candidates = list(ota_src.parent.glob("firmware.factory.bin")) or list(
+              Path(".esphome/build").glob("**/firmware.factory.bin")
+          )
+          if not factory_candidates:
+              raise SystemExit(
+                  "firmware.factory.bin not found; got: "
+                  + str([str(p) for p in Path(".esphome/build").rglob("*.bin")])
+              )
           out = Path("out")
           out.mkdir(exist_ok=True)
 
           factory = out / f"{name}.factory.bin"
           ota = out / f"{name}.ota.bin"
-          shutil.copyfile(src / "firmware.factory.bin", factory)
-          shutil.copyfile(src / "firmware.ota.bin", ota)
+          shutil.copyfile(factory_candidates[0], factory)
+          shutil.copyfile(ota_src, ota)
 
           def digest(path):
               data = path.read_bytes()
