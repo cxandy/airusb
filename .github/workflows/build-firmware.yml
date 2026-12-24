@@ -126,10 +126,12 @@ jobs:
           from pathlib import Path
           import yaml
 
+          yaml.SafeLoader.add_constructor("!secret", lambda loader, node: loader.construct_scalar(node))
           cfg = yaml.safe_load(Path("config_dump.yaml").read_text())
           name = cfg["esphome"]["name"] + "-" + cfg["esp32"]["variant"].lower()
           idedata = json.loads(Path("idedata.json").read_text())
-          src = Path(idedata["prog_path"]).parent
+          prog = idedata.get("prog_path")
+          src = Path(prog).parent if prog else next(Path(".esphome/build").glob("**/firmware.factory.bin")).parent
           out = Path("out")
           out.mkdir(exist_ok=True)
 
