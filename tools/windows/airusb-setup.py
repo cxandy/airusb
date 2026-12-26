@@ -79,6 +79,8 @@ def board_http(ip, path="", method="GET", timeout=3):
             return resp.status, resp.read().decode("utf-8", errors="replace")
     except urllib.error.HTTPError as exc:
         return exc.code, exc.read().decode("utf-8", errors="replace")
+    except Exception:
+        return None, ""
 
 
 def board_info(ip):
@@ -98,16 +100,19 @@ def board_info(ip):
 
 
 def board_switch(ip, name, action):
-    """Toggle an ESPHome switch by display name; a dropped response on reboot is normal."""
+    """Toggle an ESPHome switch by display name (legacy firmware compatibility)."""
     from urllib.parse import quote
-    path = f"switch/{quote(name)}/{action}"
-    try:
-        code, _ = board_http(ip, path, "POST", 4)
-    except Exception as exc:
-        LOG.info("board switch %s %s -> connection dropped (%s)", name, action, exc)
-        return False
+    code, _ = board_http(ip, f"switch/{quote(name)}/{action}", "POST", 4)
     LOG.info("board switch %s %s -> HTTP %s", name, action, code)
     return code == 200
+
+
+def board_button(ip, name):
+    """Press a one-shot ESPHome button; returns HTTP status (None if connection dropped)."""
+    from urllib.parse import quote
+    code, _ = board_http(ip, f"button/{quote(name)}/press", "POST", 4)
+    LOG.info("board button %s -> HTTP %s", name, code)
+    return code
 
 
 def local_subnet():
@@ -202,8 +207,12 @@ def kill_orphan_usbip(say=LOG.info):
 
 
 def power_cycle_usb(server, say=LOG.info):
-    """Use ESPHome's USB-A Port Power switch to replug the USB device."""
-    say("→ 通过 ESPHome 对 USB-A 口断电重插 ...")
+    """Replug USB-A: one button press on the board (off->2s->on), legacy switch fallback."""
+    if board_button(server, "USB-A Port Replug") == 200:
+        say("→ 已触发「USB-A Port Replug」按钮（板子内部断电重插）")
+        time.sleep(6)
+        return
+    say("→ 旧版固件：通过 USB-A Port Power 开关断电重插 ...")
     board_switch(server, "USB-A Port Power", "turn_off")
     time.sleep(2)
     board_switch(server, "USB-A Port Power", "turn_on")
@@ -221,9 +230,11 @@ def wait_board_online(server, timeout=40, say=LOG.info):
 
 
 def restart_board(server, say=LOG.info):
-    """Reboot via ESPHome's Restart Device switch; HTTP often drops mid-reboot, so always wait."""
-    say("→ 通过 ESPHome 远程重启板子 ...")
-    board_switch(server, "Restart Device", "turn_on")  # response may be lost when rebooting
+    """Reboot via ESPHome's Restart Device button (or legacy switch); always wait for recovery."""
+    code = board_button(server, "Restart Device")
+    if code == 404:
+        board_switch(server, "Restart Device", "turn_on")
+    say("→ 已触发重启按钮，等待板子重新上线 ...")
     time.sleep(4)
     alive, rssi = wait_board_online(server, timeout=40, say=say)
     say("→ 板子已重新上线" if alive else "→ 等待板子上线超时")
