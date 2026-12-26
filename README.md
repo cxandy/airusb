@@ -218,17 +218,19 @@ The Windows client is [usbip-win2](https://github.com/vadimgrn/usbip-win2)
 - `USBip-0.9.8.1-x64.exe` (Intel/AMD 64-bit)
 - `USBip-0.9.8.1-arm64.exe` (Windows on ARM64)
 - `LICENSE-usbip-win2.txt`, `SHA256SUMS.txt`
+- `install-and-attach.ps1`, `discover-airusb.ps1` (one-click setup and LAN discovery)
 
 **One-click setup:** in an elevated PowerShell (Run as Administrator), run:
 
 ```powershell
-.\tools\windows\install-and-attach.ps1 -Server 192.168.18.60
+.\tools\windows\install-and-attach.ps1
 ```
 
-Use your board's IP address or `airusb-XXXXXX.local`. The script verifies the
-installer checksums, installs usbip-win2 silently, lists the exported device,
-attaches bus `1-1`, and stashes port 1 so the printer reconnects automatically
-after a reboot.
+You don't need to know the board's IP: the script scans the local network for a
+USB/IP server on port 3240 (optionally pass `-Server <ip-or-hostname>` to choose
+explicitly). It verifies the installer checksums, installs usbip-win2 silently,
+lists the exported device, attaches bus `1-1`, and stashes port 1 so the printer
+reconnects automatically after a reboot.
 
 **Manual steps** (also from an elevated terminal, since attaching installs a
 kernel driver):
