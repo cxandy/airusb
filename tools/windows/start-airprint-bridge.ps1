@@ -10,7 +10,6 @@ param(
 $ErrorActionPreference = "Stop"
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 $bridge = Join-Path $here "airprint-bridge.py"
-$log = Join-Path $here "airprint-bridge.log"
 
 $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
 if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
@@ -43,19 +42,22 @@ Write-Host "Firewall allows inbound TCP $Port on Private networks."
 Write-Host "Checking Python dependencies ..."
 python -m pip install --quiet -r (Join-Path $here "requirements-airprint.txt")
 
-# Restart any previous bridge instance
-Get-CimInstance Win32_Process -Filter "Name = 'python.exe'" |
-    Where-Object { $_.CommandLine -and $_.CommandLine.Contains('airprint-bridge.py') } |
-    ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
-
-Write-Host "Starting AirPrint bridge for '$Printer' on port $Port ..."
-$args = @('-u', '"' + $bridge + '"', '--printer', '"' + $Printer + '"', '--port', "$Port")
-Start-Process -FilePath 'python.exe' -ArgumentList $args -WindowStyle Hidden `
-    -RedirectStandardOutput $log -RedirectStandardError ($log -replace '\.log$', '.err.log')
+# Run the bridge as a logon scheduled task so it survives reboots and shell exits.
+$taskName = "AirUSB AirPrint Bridge"
+$py = (Get-Command python.exe).Source
+$action = New-ScheduledTaskAction -Execute $py `
+    -Argument "-u `"$bridge`" --printer `"$Printer`" --port $Port" `
+    -WorkingDirectory $here
+$trigger = New-ScheduledTaskTrigger -AtLogOn
+$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
+    -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
+Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger `
+    -Settings $settings -RunLevel Highest -Force | Out-Null
+Start-ScheduledTask -TaskName $taskName
 
 Start-Sleep -Seconds 2
 Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue |
     Select-Object LocalAddress, LocalPort, State
 Write-Host "`niPhone: open Settings -> Wi-Fi (same LAN), then in an app tap Share -> Print."
 Write-Host "Look for 'AirUSB Brother MFC-7420' in the printer list."
-Write-Host "Log: $log"
+Write-Host "Task: $taskName (starts automatically at logon)"
