@@ -211,26 +211,30 @@ profile builds on ESPHome 2026.3.2. The host tests exercise its services individ
 
 ## Use it from Windows (usbip-win2)
 
-The Windows client is [usbip-win2](https://github.com/vadimgrn/usbip-win2)
-(BSD-2-Clause). Signed installers for both architectures are bundled in
-[`tools/windows/`](tools/windows) so you don't need to hunt for them:
+**Easiest: standalone installer (no Python, PowerShell, or internet needed).**
+Download [`tools/windows/AirUSB-Setup-x64.zip`](tools/windows/AirUSB-Setup-x64.zip),
+unzip it, and double-click `AirUSB-Setup.exe`. It bundles the signed
+[usbip-win2](https://github.com/vadimgrn/usbip-win2) (BSD-2-Clause) driver
+installer and the iPhone AirPrint bridge, asks for administrator permission once,
+finds the AirUSB board on the LAN automatically, attaches the printer, makes the
+connection persistent, and registers the AirPrint bridge to start at logon.
+Pick **"一键安装（电脑 + iPhone）"** or **"仅电脑打印 / 扫描"** — no IP address
+or command line required. (The exe is unsigned; Windows SmartScreen may ask you
+to choose "More info → Run anyway" on the first run.)
 
-- `USBip-0.9.8.1-x64.exe` (Intel/AMD 64-bit)
-- `USBip-0.9.8.1-arm64.exe` (Windows on ARM64)
+`tools/windows/` also contains the individual pieces for manual or ARM64 setups:
+
+- `USBip-0.9.8.1-x64.exe` / `USBip-0.9.8.1-arm64.exe` (signed upstream installers)
 - `LICENSE-usbip-win2.txt`, `SHA256SUMS.txt`
-- `install-and-attach.ps1`, `discover-airusb.ps1` (one-click setup and LAN discovery)
+- `install-and-attach.ps1`, `discover-airusb.ps1` (PowerShell setup and LAN discovery)
+- `start-airprint-bridge.ps1`, `airprint-bridge.py`, `requirements-airprint.txt` (AirPrint bridge)
+- `airusb-setup.py`, `build-installer.ps1` (source and build script for the standalone installer)
 
-**One-click setup:** in an elevated PowerShell (Run as Administrator), run:
-
-```powershell
-.\tools\windows\install-and-attach.ps1
-```
-
-You don't need to know the board's IP: the script scans the local network for a
-USB/IP server on port 3240 (optionally pass `-Server <ip-or-hostname>` to choose
-explicitly). It verifies the installer checksums, installs usbip-win2 silently,
-lists the exported device, attaches bus `1-1`, and stashes port 1 so the printer
-reconnects automatically after a reboot.
+**PowerShell one-click setup** (alternative to the standalone installer):
+in an elevated PowerShell, run `.\tools\windows\install-and-attach.ps1`. It
+scans the local network for a USB/IP server on port 3240 (optionally pass
+`-Server <ip-or-hostname>`), installs usbip-win2 silently, attaches bus `1-1`,
+and stashes port 1 so the printer reconnects automatically after a reboot.
 
 **Manual steps** (also from an elevated terminal, since attaching installs a
 kernel driver):
