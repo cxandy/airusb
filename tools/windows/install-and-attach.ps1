@@ -16,7 +16,20 @@ if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administra
 }
 
 if (-not $Server) {
-    $Server = Read-Host "AirUSB board IP or hostname (e.g. 192.168.18.60 or airusb-a1b2c3.local)"
+    . (Join-Path $here "discover-airusb.ps1")
+    Write-Host "Looking for AirUSB boards on the local network ..."
+    $boards = @(Find-AirUSBBoards)
+    if ($boards.Count -eq 1) {
+        $Server = $boards[0]
+        Write-Host "Found AirUSB at $Server"
+    } elseif ($boards.Count -gt 1) {
+        Write-Host "Found $($boards.Count) AirUSB boards: $($boards -join ', ')"
+        $Server = Read-Host "Which IP would you like to use?"
+    } else {
+        Write-Host "No AirUSB board found automatically. Make sure the board is on the same Wi-Fi."
+        Write-Host "You can also open http://airusb-XXXXXX.local/ in a browser to see its status."
+        $Server = Read-Host "AirUSB board IP or hostname"
+    }
 }
 
 # Verify bundled installers against SHA256SUMS.txt
