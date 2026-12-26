@@ -18,6 +18,7 @@ import socket
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 
 LOG_DIR = Path(os.environ.get("LOCALAPPDATA", ".")) / "AirUSB"
@@ -57,13 +58,52 @@ def elevate():
     ctypes.windll.shell32.ShellExecuteW(None, "runas", exe, args, None, 1)
 
 
-def run(cmd, check=False, timeout=300):
+def run(cmd, check=False, timeout=20):
     LOG.info("run: %s", cmd if isinstance(cmd, str) else " ".join(map(str, cmd)))
     return subprocess.run(
         cmd, shell=isinstance(cmd, str), capture_output=True, text=True,
         encoding="utf-8", errors="replace", creationflags=NO_WINDOW, timeout=timeout,
         check=check,
     )
+
+
+def board_http(ip, path="", method="GET", timeout=3):
+    """Call the ESPHome web API on the board, bypassing any Windows proxy."""
+    import urllib.request
+    import urllib.error
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    req = urllib.request.Request(f"http://{ip}/{path}", data=b"" if method == "POST" else None,
+                                 method=method)
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            return resp.status, resp.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as exc:
+        return exc.code, exc.read().decode("utf-8", errors="replace")
+
+
+def board_info(ip):
+    """Return (alive, rssi_dbm_or_None) from the board's status page and sensor."""
+    import json
+    code, _ = board_http(ip, "", "GET", 3)
+    if code != 200:
+        return False, None
+    code, body = board_http(ip, "sensor/Wi-Fi%20Signal", "GET", 3)
+    rssi = None
+    if code == 200:
+        try:
+            rssi = json.loads(body).get("value")
+        except Exception:
+            pass
+    return True, rssi
+
+
+def board_switch(ip, name, action):
+    """Toggle an ESPHome switch by display name, e.g. 'USB-A Port Power'."""
+    from urllib.parse import quote
+    path = f"switch/{quote(name)}/{action}"
+    code, body = board_http(ip, path, "POST", 4)
+    LOG.info("board switch %s %s -> HTTP %s", name, action, code)
+    return code == 200
 
 
 def local_subnet():
@@ -92,9 +132,9 @@ def discover_boards(wait=1.5):
         except OSError:
             s.close()
     import select
-    end_at = __import__("time").time() + wait
+    end_at = time.time() + wait
     open_ips = []
-    while socks and __import__("time").time() < end_at:
+    while socks and time.time() < end_at:
         _, writable, _ = select.select([], [s for _, s in socks], [], 0.2)
         ready = {id(s) for s in writable}
         remaining = []
@@ -140,23 +180,119 @@ def configure_network_and_firewall():
     LOG.info("Network profile and firewall configured")
 
 
-def attach_board(server=None, bus_id="1-1"):
+def usbip_list(server, timeout=8):
+    try:
+        r = run([str(USBIP), "list", "-r", server], timeout=timeout)
+        return True, r.stdout
+    except subprocess.TimeoutExpired:
+        return False, ""
+
+
+def power_cycle_usb(server, say=LOG.info):
+    """Use ESPHome's USB-A Port Power switch to replug the USB device."""
+    say("→ 通过 ESPHome 对 USB-A 口断电重插 ...")
+    if board_switch(server, "USB-A Port Power", "turn_off"):
+        time.sleep(2)
+        board_switch(server, "USB-A Port Power", "turn_on")
+        time.sleep(6)
+
+
+def restart_board(server, say=LOG.info):
+    """Reboot the board via ESPHome's Restart Device switch."""
+    say("→ 通过 ESPHome 远程重启板子 ...")
+    if board_switch(server, "Restart Device", "turn_on"):
+        for _ in range(15):
+            time.sleep(2)
+            alive, _ = board_info(server)
+            if alive:
+                say("→ 板子已重新上线")
+                return
+    say("→ 等待板子上线超时")
+
+
+def wait_for_export(server, bus_id="1-1", tries=3, delay=3):
+    for _ in range(tries):
+        ok, out = usbip_list(server)
+        if ok and bus_id in out:
+            return True, out
+        time.sleep(delay)
+    return False, ""
+
+
+def attach_board(server=None, bus_id="1-1", status=None):
+    def say(msg):
+        LOG.info(msg)
+        if status:
+            status(msg)
+
     if not USBIP.exists():
-        raise RuntimeError("usbip-win2 is not installed")
+        raise RuntimeError("usbip-win2 未安装")
     if not server:
         boards = discover_boards()
         if len(boards) == 1:
             server = boards[0]
         elif len(boards) > 1:
-            raise RuntimeError(f"Multiple AirUSB boards found: {', '.join(boards)}; specify one")
+            raise RuntimeError(f"发现多台 AirUSB：{', '.join(boards)}，请手动指定")
         else:
-            raise RuntimeError("No AirUSB board found on the LAN. Check Wi-Fi and try again.")
-    LOG.info("Using AirUSB board at %s", server)
-    r = run([str(USBIP), "list", "-r", server])
-    LOG.info("%s", r.stdout.strip())
-    r = run([str(USBIP), "attach", "-r", server, "-b", bus_id, "--once"])
-    LOG.info("%s", (r.stdout + r.stderr).strip())
-    run([str(USBIP), "port", "--stash", "1"])
+            raise RuntimeError("局域网内未发现 AirUSB 板子，请确认板子已连上同一 Wi-Fi")
+
+    # 1. Board alive + Wi-Fi signal
+    alive, rssi = board_info(server)
+    say(f"① 板子 {server}：{'在线' if alive else 'Web 页面无响应'}"
+        + (f"，Wi-Fi {rssi} dBm" if rssi is not None else ""))
+    if not alive:
+        boards = discover_boards()
+        if boards:
+            server = boards[0]
+            alive, rssi = board_info(server)
+            say(f"① 重新发现板子 {server}：{'在线' if alive else '无响应'}")
+        if not alive:
+            raise RuntimeError("板子 Web 页面无响应，请检查 Wi-Fi 或在路由器里查看其 IP")
+
+    # 2. USB device enumerated / exported
+    ok, out = usbip_list(server)
+    if ok and bus_id in out:
+        dev = next((l.strip() for l in out.splitlines() if bus_id in l), bus_id)
+        say(f"② 打印机已就绪：{dev}")
+    else:
+        say("② 板子尚未枚举出 USB 打印机，开始自动恢复 ...")
+        power_cycle_usb(server, say)
+        ok, out = wait_for_export(server, bus_id)
+        if not ok:
+            restart_board(server, say)
+            ok, out = wait_for_export(server, bus_id, tries=5, delay=2)
+        if not ok:
+            raise RuntimeError("板子仍无法枚举 USB 打印机：请检查 USB-A 接线与 5V 供电，"
+                               f"或打开 http://{server}/ 查看状态")
+        say("② 自动恢复成功，打印机现已导出")
+
+    # 3. Drop an existing local session before re-attaching
+    try:
+        ports = run([str(USBIP), "port"], timeout=8).stdout
+        if "device in use" in ports or "Port 01" in ports:
+            say("③ 检测到已有连接，先断开旧会话 ...")
+            run([str(USBIP), "detach", "-p", "1"], timeout=8)
+    except subprocess.TimeoutExpired:
+        pass
+
+    # 4. Attach with a short timeout and one recovery retry
+    for attempt in range(2):
+        try:
+            r = run([str(USBIP), "attach", "-r", server, "-b", bus_id, "--once"], timeout=20)
+            say("④ " + (r.stdout + r.stderr).strip())
+            if r.returncode == 0:
+                break
+        except subprocess.TimeoutExpired:
+            say("④ 连接超时（20 秒），尝试断电重插后重试 ...")
+            power_cycle_usb(server, say)
+            ok, out = wait_for_export(server, bus_id)
+            if not ok:
+                raise RuntimeError(f"重插后板子仍未导出打印机，请查看板子状态页 http://{server}/")
+    else:
+        raise RuntimeError(f"连接打印机失败，请查看板子状态页 http://{server}/")
+
+    run([str(USBIP), "port", "--stash", "1"], timeout=10)
+    say("⑤ 已保存持久化重连")
     return server
 
 
@@ -197,7 +333,7 @@ def do_install(with_airprint=True, server=None, status=None):
     say("1/5 安装 USB/IP 驱动 (usbip-win2) ...")
     install_usbip_win2()
     say("2/5 扫描局域网内的 AirUSB 板子 ...")
-    server = attach_board(server)
+    server = attach_board(server, status=say)
     say(f"已连接 AirUSB ({server})")
     say("3/5 配置网络与防火墙 ...")
     configure_network_and_firewall()
@@ -249,7 +385,7 @@ def main():
 
     root = tk.Tk()
     root.title("AirUSB 一键安装")
-    root.geometry("620x460")
+    root.geometry("720x460")
     tk.Label(root, text="AirUSB — 无线 USB 打印机安装", font=("Microsoft YaHei UI", 14, "bold")).pack(pady=(14, 6))
     tk.Label(root, text="请保持电脑与 AirUSB 板子在同一 Wi-Fi，然后点下方按钮。",
              font=("Microsoft YaHei UI", 10)).pack()
@@ -272,6 +408,30 @@ def main():
         finally:
             buttons[0]["state"] = buttons[1]["state"] = buttons[2]["state"] = "normal"
 
+    def recover_worker():
+        for b in buttons:
+            b["state"] = "disabled"
+        try:
+            boards = discover_boards()
+            if not boards:
+                raise RuntimeError("未发现 AirUSB 板子，请检查 Wi-Fi")
+            server = boards[0]
+            alive, rssi = board_info(server)
+            status(f"板子 {server}：{'在线' if alive else '无响应'}"
+                   + (f"，Wi-Fi {rssi} dBm" if rssi is not None else ""))
+            power_cycle_usb(server, status)
+            ok, _ = wait_for_export(server)
+            if not ok:
+                restart_board(server, status)
+                ok, _ = wait_for_export(server, tries=5, delay=2)
+            status("恢复完成：打印机已重新枚举" if ok else "仍未枚举出打印机，请检查 USB-A 接线与供电")
+        except Exception as exc:
+            LOG.exception("recovery failed")
+            status("恢复失败：" + str(exc) + f"\n详细日志：{LOG_FILE}")
+        finally:
+            for b in buttons:
+                b["state"] = "normal"
+
     def start(with_airprint):
         threading.Thread(target=worker, args=(with_airprint,), daemon=True).start()
 
@@ -281,6 +441,7 @@ def main():
         tk.Button(bar, text="一键安装（电脑 + iPhone）", command=lambda: start(True), width=24),
         tk.Button(bar, text="仅电脑打印 / 扫描", command=lambda: start(False), width=20),
         tk.Button(bar, text="重新连接打印机", command=lambda: start(False), width=18),
+        tk.Button(bar, text="重启板子 / 重新枚举 USB", command=lambda: threading.Thread(target=recover_worker, daemon=True).start(), width=24),
     ]
     for b in buttons:
         b.pack(side="left", padx=4)
