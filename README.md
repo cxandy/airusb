@@ -251,7 +251,8 @@ kernel driver):
    reboot, run `usbip port --stash 1`; detach with `usbip detach -p <port>`.
 
 Only one PC can use the board at a time. If a job hangs, check `usbip port`,
-detach and re-attach, or power-cycle the USB-A port from the board's web page.
+detach and re-attach, or press the **USB-A Port Replug** / **Restart Device** buttons
+on the board's web page.
 
 ### Print from iPhone / iPad (AirPrint via the Windows PC)
 
