@@ -49,7 +49,7 @@ Get-CimInstance Win32_Process -Filter "Name = 'python.exe'" |
     ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
 
 Write-Host "Starting AirPrint bridge for '$Printer' on port $Port ..."
-$args = @('"' + $bridge + '"', '--printer', '"' + $Printer + '"', '--port', "$Port")
+$args = @('-u', '"' + $bridge + '"', '--printer', '"' + $Printer + '"', '--port', "$Port")
 Start-Process -FilePath 'python.exe' -ArgumentList $args -WindowStyle Hidden `
     -RedirectStandardOutput $log -RedirectStandardError ($log -replace '\.log$', '.err.log')
 
