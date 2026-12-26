@@ -98,10 +98,14 @@ def board_info(ip):
 
 
 def board_switch(ip, name, action):
-    """Toggle an ESPHome switch by display name, e.g. 'USB-A Port Power'."""
+    """Toggle an ESPHome switch by display name; a dropped response on reboot is normal."""
     from urllib.parse import quote
     path = f"switch/{quote(name)}/{action}"
-    code, body = board_http(ip, path, "POST", 4)
+    try:
+        code, _ = board_http(ip, path, "POST", 4)
+    except Exception as exc:
+        LOG.info("board switch %s %s -> connection dropped (%s)", name, action, exc)
+        return False
     LOG.info("board switch %s %s -> HTTP %s", name, action, code)
     return code == 200
 
@@ -200,32 +204,83 @@ def kill_orphan_usbip(say=LOG.info):
 def power_cycle_usb(server, say=LOG.info):
     """Use ESPHome's USB-A Port Power switch to replug the USB device."""
     say("→ 通过 ESPHome 对 USB-A 口断电重插 ...")
-    if board_switch(server, "USB-A Port Power", "turn_off"):
+    board_switch(server, "USB-A Port Power", "turn_off")
+    time.sleep(2)
+    board_switch(server, "USB-A Port Power", "turn_on")
+    time.sleep(5)
+
+
+def wait_board_online(server, timeout=40, say=LOG.info):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        alive, rssi = board_info(server)
+        if alive:
+            return True, rssi
         time.sleep(2)
-        board_switch(server, "USB-A Port Power", "turn_on")
-        time.sleep(6)
+    return False, None
 
 
 def restart_board(server, say=LOG.info):
-    """Reboot the board via ESPHome's Restart Device switch."""
+    """Reboot via ESPHome's Restart Device switch; HTTP often drops mid-reboot, so always wait."""
     say("→ 通过 ESPHome 远程重启板子 ...")
-    if board_switch(server, "Restart Device", "turn_on"):
-        for _ in range(15):
-            time.sleep(2)
-            alive, _ = board_info(server)
-            if alive:
-                say("→ 板子已重新上线")
-                return
-    say("→ 等待板子上线超时")
+    board_switch(server, "Restart Device", "turn_on")  # response may be lost when rebooting
+    time.sleep(4)
+    alive, rssi = wait_board_online(server, timeout=40, say=say)
+    say("→ 板子已重新上线" if alive else "→ 等待板子上线超时")
+    return alive
 
 
-def wait_for_export(server, bus_id="1-1", tries=3, delay=3):
+def wait_for_export(server, bus_id="1-1", tries=5, delay=2):
+    """Wait until the board exports the USB device (only call when board is online)."""
     for _ in range(tries):
         ok, out = usbip_list(server)
         if ok and bus_id in out:
             return True, out
         time.sleep(delay)
     return False, ""
+
+
+def clean_pc_session(say=LOG.info):
+    """Clean stale PC-side sessions BEFORE touching the board."""
+    say("① 清理本机残留 USB/IP 会话 ...")
+    try:
+        run([str(USBIP), "detach", "-p", "1"], timeout=6)
+    except (subprocess.TimeoutExpired, OSError):
+        pass
+    kill_orphan_usbip(say)
+
+
+def reenumerate_usb(server, say=LOG.info):
+    """Escalate: USB-A power cycle -> board reboot, waiting for board online between steps."""
+    power_cycle_usb(server, say)
+    ok, out = wait_for_export(server)
+    if ok:
+        return True
+    say("→ 断电重插后仍未枚举，改为重启板子 ...")
+    if restart_board(server, say):
+        return wait_for_export(server, tries=6, delay=2)[0]
+    return False
+
+
+def try_attach(server, bus_id="1-1", say=LOG.info, timeout=20):
+    """Run usbip attach with a short timeout; always kill its process tree on timeout."""
+    proc = subprocess.Popen(
+        [str(USBIP), "attach", "-r", server, "-b", bus_id, "--once"],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        creationflags=NO_WINDOW,
+    )
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+        msg = (stdout + stderr).decode("utf-8", errors="replace").strip()
+        say(msg or "attach 结束")
+        return proc.returncode == 0
+    except subprocess.TimeoutExpired:
+        say(f"attach 超时（{timeout} 秒），结束进程树 ...")
+        try:
+            run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], timeout=8)
+        except subprocess.TimeoutExpired:
+            pass
+        return False
 
 
 def attach_board(server=None, bus_id="1-1", status=None):
@@ -245,70 +300,44 @@ def attach_board(server=None, bus_id="1-1", status=None):
         else:
             raise RuntimeError("局域网内未发现 AirUSB 板子，请确认板子已连上同一 Wi-Fi")
 
-    # 1. Board alive + Wi-Fi signal
+    # 1. PC side first: a stale daemon locks the driver and blocks attach before TCP connect
+    clean_pc_session(say)
+
+    # 2. Board online + Wi-Fi signal
     alive, rssi = board_info(server)
-    say(f"① 板子 {server}：{'在线' if alive else 'Web 页面无响应'}"
+    say(f"② 板子 {server}：{'在线' if alive else 'Web 页面无响应'}"
         + (f"，Wi-Fi {rssi} dBm" if rssi is not None else ""))
     if not alive:
         boards = discover_boards()
         if boards:
             server = boards[0]
             alive, rssi = board_info(server)
-            say(f"① 重新发现板子 {server}：{'在线' if alive else '无响应'}")
+            say(f"② 重新发现板子 {server}：{'在线' if alive else '无响应'}")
         if not alive:
             raise RuntimeError("板子 Web 页面无响应，请检查 Wi-Fi 或在路由器里查看其 IP")
+    if rssi is not None and rssi < -65:
+        say(f"⚠ Wi-Fi 信号较弱（{rssi} dBm），建议将板子靠近路由器")
 
-    # 2. USB device enumerated / exported
+    # 3. USB device enumerated / exported
     ok, out = usbip_list(server)
     if ok and bus_id in out:
         dev = next((l.strip() for l in out.splitlines() if bus_id in l), bus_id)
-        say(f"② 打印机已就绪：{dev}")
+        say(f"③ 打印机已枚举：{dev}")
     else:
-        say("② 板子尚未枚举出 USB 打印机，开始自动恢复 ...")
-        power_cycle_usb(server, say)
-        ok, out = wait_for_export(server, bus_id)
-        if not ok:
-            restart_board(server, say)
-            ok, out = wait_for_export(server, bus_id, tries=5, delay=2)
-        if not ok:
+        say("③ 板子尚未枚举出 USB 打印机，开始恢复 ...")
+        if not reenumerate_usb(server, say):
             raise RuntimeError("板子仍无法枚举 USB 打印机：请检查 USB-A 接线与 5V 供电，"
                                f"或打开 http://{server}/ 查看状态")
-        say("② 自动恢复成功，打印机现已导出")
+        say("③ 恢复成功，打印机现已导出")
 
-    # 3. Clean stale local sessions / orphan usbip.exe daemons before attaching
-    say("③ 清理残留的 USB/IP 会话 ...")
-    try:
-        run([str(USBIP), "detach", "-p", "1"], timeout=8)
-    except subprocess.TimeoutExpired:
-        pass
-    kill_orphan_usbip(say)
-
-    # 4. Attach with a short timeout; on timeout kill child tree and retry once
-    for attempt in range(2):
-        proc = subprocess.Popen(
-            [str(USBIP), "attach", "-r", server, "-b", bus_id, "--once"],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            creationflags=NO_WINDOW,
-        )
-        try:
-            stdout, stderr = proc.communicate(timeout=20)
-            msg = (stdout + stderr).decode("utf-8", errors="replace").strip()
-            say("④ " + msg)
-            if proc.returncode == 0:
-                break
-        except subprocess.TimeoutExpired:
-            say("④ 连接超时（20 秒），结束残留进程并重新枚举 ...")
-            try:
-                run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], timeout=8)
-            except subprocess.TimeoutExpired:
-                pass
-            kill_orphan_usbip(say)
-            power_cycle_usb(server, say)
-            ok, out = wait_for_export(server, bus_id)
-            if not ok:
-                raise RuntimeError(f"重插后板子仍未导出打印机，请查看板子状态页 http://{server}/")
-    else:
-        raise RuntimeError(f"连接打印机失败，请查看板子状态页 http://{server}/")
+    # 4. Attach (one recovery retry: clean PC + re-enumerate board)
+    if not try_attach(server, bus_id, say):
+        say("④ 首次连接失败，清理会话并重新枚举后重试 ...")
+        clean_pc_session(say)
+        if not reenumerate_usb(server, say):
+            raise RuntimeError(f"重新枚举后仍未导出打印机，请查看板子状态页 http://{server}/")
+        if not try_attach(server, bus_id, say):
+            raise RuntimeError(f"连接打印机失败：请查看 http://{server}/ 与 %s" % LOG_FILE)
 
     run([str(USBIP), "port", "--stash", "1"], timeout=10)
     say("⑤ 已保存持久化重连")
@@ -431,19 +460,8 @@ def main():
         for b in buttons:
             b["state"] = "disabled"
         try:
-            boards = discover_boards()
-            if not boards:
-                raise RuntimeError("未发现 AirUSB 板子，请检查 Wi-Fi")
-            server = boards[0]
-            alive, rssi = board_info(server)
-            status(f"板子 {server}：{'在线' if alive else '无响应'}"
-                   + (f"，Wi-Fi {rssi} dBm" if rssi is not None else ""))
-            power_cycle_usb(server, status)
-            ok, _ = wait_for_export(server)
-            if not ok:
-                restart_board(server, status)
-                ok, _ = wait_for_export(server, tries=5, delay=2)
-            status("恢复完成：打印机已重新枚举" if ok else "仍未枚举出打印机，请检查 USB-A 接线与供电")
+            server = attach_board(status=status)
+            status(f"恢复完成：已连接到 {server}")
         except Exception as exc:
             LOG.exception("recovery failed")
             status("恢复失败：" + str(exc) + f"\n详细日志：{LOG_FILE}")
@@ -460,7 +478,7 @@ def main():
         tk.Button(bar, text="一键安装（电脑 + iPhone）", command=lambda: start(True), width=24),
         tk.Button(bar, text="仅电脑打印 / 扫描", command=lambda: start(False), width=20),
         tk.Button(bar, text="重新连接打印机", command=lambda: start(False), width=18),
-        tk.Button(bar, text="重启板子 / 重新枚举 USB", command=lambda: threading.Thread(target=recover_worker, daemon=True).start(), width=24),
+        tk.Button(bar, text="重新枚举 / 修复连接", command=lambda: threading.Thread(target=recover_worker, daemon=True).start(), width=22),
     ]
     for b in buttons:
         b.pack(side="left", padx=4)
