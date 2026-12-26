@@ -152,15 +152,25 @@ sensor:
     update_interval: 60s
     entity_category: "diagnostic"
 
-switch:
+# One-shot diagnostic actions: press a button, no ON/OFF state to manage.
+button:
   - platform: restart
     name: "Restart Device"
     entity_category: "diagnostic"
-  # USB-A VBUS enable. Drives the load switch EN pin high at boot so the port
-  # has power; the usbip component pulses it to replug a stuck device.
+  - platform: template
+    name: "USB-A Port Replug"
+    entity_category: "diagnostic"
+    on_press:
+      - switch.turn_off: usb_a_vbus
+      - delay: 2s
+      - switch.turn_on: usb_a_vbus
+
+# USB-A VBUS enable. Drives the load switch EN pin high at boot so the port
+# has power; the usbip component pulses it to replug a stuck device.
+# Hidden from the UI: use the "USB-A Port Replug" button above instead.
+switch:
   - platform: gpio
     pin: ${vbus_gpio}
     id: usb_a_vbus
-    name: "USB-A Port Power"
+    internal: true
     restore_mode: ALWAYS_ON
-    entity_category: "diagnostic"
