@@ -188,6 +188,15 @@ def usbip_list(server, timeout=8):
         return False, ""
 
 
+def kill_orphan_usbip(say=LOG.info):
+    """Remove stale usbip.exe daemon processes holding the libusbK driver lock."""
+    try:
+        r = run(["taskkill", "/F", "/T", "/IM", "usbip.exe"], timeout=10)
+        say("→ 清理残留 usbip 进程：" + (r.stdout + r.stderr).strip().replace("\r\n", " "))
+    except subprocess.TimeoutExpired:
+        say("→ 清理残留 usbip 进程超时")
+
+
 def power_cycle_usb(server, say=LOG.info):
     """Use ESPHome's USB-A Port Power switch to replug the USB device."""
     say("→ 通过 ESPHome 对 USB-A 口断电重插 ...")
@@ -266,24 +275,34 @@ def attach_board(server=None, bus_id="1-1", status=None):
                                f"或打开 http://{server}/ 查看状态")
         say("② 自动恢复成功，打印机现已导出")
 
-    # 3. Drop an existing local session before re-attaching
+    # 3. Clean stale local sessions / orphan usbip.exe daemons before attaching
+    say("③ 清理残留的 USB/IP 会话 ...")
     try:
-        ports = run([str(USBIP), "port"], timeout=8).stdout
-        if "device in use" in ports or "Port 01" in ports:
-            say("③ 检测到已有连接，先断开旧会话 ...")
-            run([str(USBIP), "detach", "-p", "1"], timeout=8)
+        run([str(USBIP), "detach", "-p", "1"], timeout=8)
     except subprocess.TimeoutExpired:
         pass
+    kill_orphan_usbip(say)
 
-    # 4. Attach with a short timeout and one recovery retry
+    # 4. Attach with a short timeout; on timeout kill child tree and retry once
     for attempt in range(2):
+        proc = subprocess.Popen(
+            [str(USBIP), "attach", "-r", server, "-b", bus_id, "--once"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            creationflags=NO_WINDOW,
+        )
         try:
-            r = run([str(USBIP), "attach", "-r", server, "-b", bus_id, "--once"], timeout=20)
-            say("④ " + (r.stdout + r.stderr).strip())
-            if r.returncode == 0:
+            stdout, stderr = proc.communicate(timeout=20)
+            msg = (stdout + stderr).decode("utf-8", errors="replace").strip()
+            say("④ " + msg)
+            if proc.returncode == 0:
                 break
         except subprocess.TimeoutExpired:
-            say("④ 连接超时（20 秒），尝试断电重插后重试 ...")
+            say("④ 连接超时（20 秒），结束残留进程并重新枚举 ...")
+            try:
+                run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], timeout=8)
+            except subprocess.TimeoutExpired:
+                pass
+            kill_orphan_usbip(say)
             power_cycle_usb(server, say)
             ok, out = wait_for_export(server, bus_id)
             if not ok:
