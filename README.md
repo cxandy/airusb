@@ -212,8 +212,8 @@ profile builds on ESPHome 2026.3.2. The host tests exercise its services individ
 ## Use it from Windows (usbip-win2)
 
 **Easiest: standalone installer (no Python, PowerShell, or internet needed).**
-Download [`tools/windows/AirUSB-Setup-x64.zip`](tools/windows/AirUSB-Setup-x64.zip),
-unzip it, and double-click `AirUSB-Setup.exe`. It bundles the signed
+Download [`AirUSB-Setup-x64.zip`](https://github.com/cxandy/airusb/releases/download/firmware-latest/AirUSB-Setup-x64.zip)
+from the `firmware-latest` release, unzip it, and double-click `AirUSB-Setup.exe`. It bundles the signed
 [usbip-win2](https://github.com/vadimgrn/usbip-win2) (BSD-2-Clause) driver
 installer and the iPhone AirPrint bridge, asks for administrator permission once,
 finds the AirUSB board on the LAN automatically, attaches the printer, makes the
