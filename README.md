@@ -218,15 +218,28 @@ from the `firmware-latest` release, unzip it, and double-click `AirUSB-Setup.exe
 installer and the iPhone AirPrint bridge, asks for administrator permission once,
 finds the AirUSB board on the LAN automatically, attaches the printer, makes the
 connection persistent, and registers the AirPrint bridge to start at logon.
-Pick **"一键安装（电脑 + iPhone）"** or **"仅电脑打印 / 扫描"** — no IP address
-or command line required. (The exe is unsigned; Windows SmartScreen may ask you
+Pick **"一键安装（电脑 + iPhone）"** or **"仅电脑打印 / 扫描"** (the latter skips
+printer sharing, the firewall rule and the bridge task) — no IP address or
+command line required. The installer bundles usbip-win2 for both x64 and ARM64.
+**"重新连接打印机"** re-runs discovery and attach; **"重新枚举 / 修复连接"**
+additionally power-cycles the board's USB-A port and reboots it when the printer
+is not enumerated. **"卸载 / 还原本机"** removes the bridge task, USB/IP attach
+and persistent reconnect, firewall rule and `AirUSB` share again, while keeping
+the installed printer drivers. Logs are written to
+`%LOCALAPPDATA%\AirUSB\setup.log` and `bridge.log`; the GUI has an
+"打开日志文件夹" button. (The exe is unsigned; Windows SmartScreen may ask you
 to choose "More info → Run anyway" on the first run.)
+
+For scripted use, `AirUSB-Setup.exe --install` (add `--no-airprint` for PC-only,
+`--server <ip>` for a specific board), `--attach` and `--uninstall` (add
+`--remove-driver` to also uninstall usbip-win2) run the same steps from an
+elevated prompt.
 
 `tools/windows/` also contains the individual pieces for manual or ARM64 setups:
 
 - `USBip-0.9.8.1-x64.exe` / `USBip-0.9.8.1-arm64.exe` (signed upstream installers)
 - `LICENSE-usbip-win2.txt`, `SHA256SUMS.txt`
-- `install-and-attach.ps1`, `discover-airusb.ps1` (PowerShell setup and LAN discovery)
+- `install-and-attach.ps1`, `discover-airusb.ps1`, `uninstall-airusb.ps1` (PowerShell setup, LAN discovery and restore)
 - `start-airprint-bridge.ps1`, `airprint-bridge.py`, `requirements-airprint.txt` (AirPrint bridge)
 - `airusb-setup.py`, `build-installer.ps1` (source and build script for the standalone installer)
 
@@ -235,6 +248,8 @@ in an elevated PowerShell, run `.\tools\windows\install-and-attach.ps1`. It
 scans the local network for a USB/IP server on port 3240 (optionally pass
 `-Server <ip-or-hostname>`), installs usbip-win2 silently, attaches bus `1-1`,
 and stashes port 1 so the printer reconnects automatically after a reboot.
+To undo a manual install, run `.\tools\windows\uninstall-airusb.ps1` from an
+elevated PowerShell (add `-RemoveDriver` to also uninstall usbip-win2).
 
 **Manual steps** (also from an elevated terminal, since attaching installs a
 kernel driver):
