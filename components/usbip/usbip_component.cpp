@@ -2277,7 +2277,7 @@ void USBIPComponent::dump_config() {
   ESP_LOGCONFIG(TAG, "USB/IP Component:");
   ESP_LOGCONFIG(TAG, "  Port: %d", this->port_);
 #ifdef USE_USBIP_AIRPRINT
-  ESP_LOGCONFIG(TAG, "  AirPrint: Epson ESC/P-R, A4");
+  ESP_LOGCONFIG(TAG, "  AirPrint: Epson ESC/P-R or Brother HBP, A4");
 #endif
 #ifdef USE_USBIP_AIRPLAY
   ESP_LOGCONFIG(TAG, "  AirPlay receiver: %s", "enabled");

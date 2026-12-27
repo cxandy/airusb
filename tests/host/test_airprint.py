@@ -1,6 +1,7 @@
-"""Run IPP/CUPS against the firmware's loopback printer and check the Epson stream."""
+"""Run IPP/CUPS against the firmware's loopback printer and check the raster streams."""
 from http.client import HTTPConnection
 from pathlib import Path
+import re
 import shutil
 import socket
 from struct import pack, unpack_from
@@ -34,10 +35,114 @@ def page(dpi=300, rgb=True):
     return header + rows
 
 
+def hbp_page(content=True):
+    """600 dpi grayscale A4. Content rows probe the brlaser HBP crop window."""
+    width, height = 4960, 7016
+    header = bytes([8, 0, 1, 4]) + bytes(8)
+    header += pack(">III", width, height, 600) + bytes(8)
+
+    def repeat(count, value):
+        out = bytearray()
+        while count:
+            n = min(count, 128)
+            out += bytes([n - 1, value])
+            count -= n
+        return out
+
+    rows = bytearray([132, 128])  # 133 white lines above the printable window
+    if content:
+        # Black outside the left/right crop margins plus a black bar inside:
+        # page pixels 80..880 map to HBP pixels 16..816.
+        row = repeat(64, 0) + repeat(16, 255) + repeat(1, 0) + repeat(800, 0)
+        row += repeat(4015, 255) + repeat(64, 0)
+        rows += bytes([9]) + row  # ten identical content lines
+        left = height - 133 - 10
+    else:
+        left = height - 133
+    while left:
+        repeat = min(left, 256)
+        rows += bytes([repeat - 1, 128])
+        left -= repeat
+    return header + rows
+
+
+def hbp_page_300():
+    """300 dpi grayscale A4: checks nearest-neighbour mapping into HBP rows."""
+    width, height, dpi = 2480, 3508, 300
+    header = bytes([8, 0, 1, 4]) + bytes(8)
+    header += pack(">III", width, height, dpi) + bytes(8)
+
+    def pixels(count, value):
+        out = bytearray()
+        while count:
+            n = min(count, 128)
+            out += bytes([n - 1, value])
+            count -= n
+        return out
+
+    rows = bytearray([66, 128])  # 67 white rows
+    rows += bytes([0]) + pixels(width, 0)  # row 67: black
+    rows += bytes([0, 128])  # row 68: white
+    # row 69: x=100..199 black
+    rows += bytes([0]) + pixels(100, 255) + pixels(100, 0) + bytes([128])
+    left = height - 70
+    while left:
+        n = min(left, 256)
+        rows += bytes([n - 1, 128])
+        left -= n
+    return header + rows
+
+
+def hbp_page_srgb():
+    """600 dpi sRGB A4: pure green probes luma conversion and dithering."""
+    width, height, dpi = 4960, 7016, 600
+    header = bytes([24, 1, 1, 4]) + bytes(8)
+    header += pack(">III", width, height, dpi) + bytes(8)
+    rows = bytearray([132, 128])  # 133 white rows
+    # 64 white pixels, 64 pure-green pixels, then white to the right edge.
+    rows += bytes([0, 63, 255, 255, 255, 63, 0, 255, 0, 128])
+    left = height - 134
+    while left:
+        n = min(left, 256)
+        rows += bytes([n - 1, 128])
+        left -= n
+    return header + rows
+
+
 def document(*pages, count=None):
     if count is None:
         count = len(pages)
     return b"UNIRAST\0" + pack(">I", count) + b"".join(pages)
+
+
+def params(port):
+    url = f"ipp://127.0.0.1:{port}/ipp/print"
+    address = ("127.0.0.1", port)
+
+    def http(method="POST", body=None, chunked=False, path="/ipp/print", status=200):
+        conn = HTTPConnection(*address, timeout=5)
+        if chunked:
+            body = [body[i:i+37] for i in range(0, len(body), 37)]
+        conn.request(method, path, body, {"Content-Type": "application/ipp"}, encode_chunked=chunked)
+        response = conn.getresponse()
+        assert response.status == status, response.status
+        content = response.read()
+        if method == "POST" and status == 200:
+            assert response.getheader("Content-Type") == "application/ipp"
+        conn.close()
+        return content
+
+    def ipp(op, attrs=b"", doc=b"", status=0, chunked=False):
+        body = pack(">HHIB", 0x0200, op, 17, 1)
+        body += attr(0x47, "attributes-charset", "utf-8")
+        body += attr(0x48, "attributes-natural-language", "en")
+        body += attr(0x45, "printer-uri", url) + attrs + b"\x03" + doc
+        r = http(body=body, chunked=chunked)
+        assert unpack_from(">HHI", r) == (0x0200, status, 17), (op, r[:8])
+        assert r[-1] == 3
+        return r
+
+    return url, address, http, ipp
 
 
 def check_output(data, expected):
@@ -74,31 +179,7 @@ def check_output(data, expected):
 
 
 def exercise(port, spool):
-    url = f"ipp://127.0.0.1:{port}/ipp/print"
-    address = ("127.0.0.1", port)
-
-    def http(method="POST", body=None, chunked=False, path="/ipp/print", status=200):
-        conn = HTTPConnection(*address, timeout=5)
-        if chunked:
-            body = [body[i:i+37] for i in range(0, len(body), 37)]
-        conn.request(method, path, body, {"Content-Type": "application/ipp"}, encode_chunked=chunked)
-        response = conn.getresponse()
-        assert response.status == status, response.status
-        content = response.read()
-        if method == "POST" and status == 200:
-            assert response.getheader("Content-Type") == "application/ipp"
-        conn.close()
-        return content
-
-    def ipp(op, attrs=b"", doc=b"", status=0, chunked=False):
-        body = pack(">HHIB", 0x0200, op, 17, 1)
-        body += attr(0x47, "attributes-charset", "utf-8")
-        body += attr(0x48, "attributes-natural-language", "en")
-        body += attr(0x45, "printer-uri", url) + attrs + b"\x03" + doc
-        r = http(body=body, chunked=chunked)
-        assert unpack_from(">HHI", r) == (0x0200, status, 17), (op, r[:8])
-        assert r[-1] == 3
-        return r
+    url, address, http, ipp = params(port)
 
     # A client may leave speculative connections parked before sending a job.
     with socket.create_connection(address, timeout=5):
@@ -113,6 +194,7 @@ def exercise(port, spool):
             assert catalog not in r and desc in r and default in r
         r = attributes("all", "media-col-database")
         assert b"EPSON L3210 Series" in r and b"media-col-database" in r and b"image/urf" in r
+        assert b"RS300-360" in r and b"SRGB24" in r and b"ESCPR1" in r
         r = attributes("none")
         assert catalog not in r and desc not in r and default not in r
         r = attributes("media-col-database")
@@ -177,12 +259,197 @@ def exercise(port, spool):
         print("SKIP: optional CUPS ipptool checks")
 
 
+def ipp_attributes(response):
+    """Parse flat IPP attributes, carrying repeated attribute names."""
+    assert response[-1] == 3
+    pos, name, attrs = 8, b"", []
+    while pos < len(response) - 1:
+        tag = response[pos]
+        pos += 1
+        if tag < 0x10:
+            continue
+        size = unpack_from(">H", response, pos)[0]
+        pos += 2
+        key = response[pos:pos+size]
+        pos += size
+        size = unpack_from(">H", response, pos)[0]
+        pos += 2
+        value = response[pos:pos+size]
+        pos += size
+        if key:
+            name = key
+        attrs.append((tag, name, value))
+    assert pos == len(response) - 1
+    return attrs
+
+
+def decode_hbp_row(block, pos, ref):
+    row = bytearray(ref)
+
+    def overflow(p):
+        value = 0
+        while block[p] == 255:
+            value += 255
+            p += 1
+        return value + block[p], p + 1
+
+    edits = block[pos]
+    pos += 1
+    if edits == 0xFF:
+        return bytes(604), pos, bytes(604)
+    if edits == 0:
+        return bytes(ref), pos, bytes(ref)
+    assert edits <= 254
+    # Offsets are relative to the cursor left by the previous edit.
+    cursor, left = 0, edits
+    while left:
+        code = block[pos]
+        pos += 1
+        if code & 0x80:
+            offset = (code >> 5) & 3
+            count = code & 31
+            if offset == 3:
+                extra, pos = overflow(pos)
+                offset += extra
+            if count == 31:
+                extra, pos = overflow(pos)
+                count += extra
+            count += 2
+            cursor += offset
+            value = block[pos]
+            pos += 1
+            for i in range(count):
+                row[cursor + i] = value
+            cursor += count
+            left -= 1
+        else:
+            offset = code >> 3
+            count = code & 7
+            if offset == 15:
+                extra, pos = overflow(pos)
+                offset += extra
+            if count == 7:
+                extra, pos = overflow(pos)
+                count += extra
+            count += 1
+            cursor += offset
+            row[cursor:cursor + count] = block[pos:pos + count]
+            pos += count
+            cursor += count
+            left -= 1
+    return bytes(row), pos, bytes(row)
+
+
+def decode_hbp(data):
+    """Independently decode the brlaser-derived HBP job into 604-byte rows."""
+    assert data[:128] == bytes(128)
+    pos = 128
+    head = b'\x1b%-12345X@PJL\n@PJL JOB NAME="IPP"\n'
+    assert data[pos:pos + len(head)] == head
+    pos += len(head)
+    setup = (b"\x1b%-12345X@PJL\n"
+             b"@PJL SET RAS1200MODE = FALSE\n"
+             b"@PJL SET RESOLUTION = 600\n"
+             b"@PJL SET ECONOMODE = OFF\n"
+             b"@PJL SET SOURCETRAY = AUTO\n"
+             b"@PJL SET MEDIATYPE = PLAIN\n"
+             b"@PJL SET PAPER = A4\n"
+             b"@PJL SET PAGEPROTECT = AUTO\n"
+             b"@PJL SET ORIENTATION = PORTRAIT\n"
+             b"@PJL ENTER LANGUAGE = PCL\n"
+             b"\x1bE\x1b&l1X")
+    assert data[pos:pos + len(setup)] == setup
+    pos += len(setup)
+    footer = b'\x1b%-12345X@PJL\n@PJL EOJ NAME="IPP"\n\x1b%-12345X\n'
+    pages = []
+    while True:
+        if data[pos:pos + len(footer)] == footer:
+            pos += len(footer)
+            break
+        assert data[pos:pos + 8] == b"\x1b*b1030m"
+        pos += 8
+        rows, ref = [], bytes(604)
+        while True:
+            if data[pos:pos + 6] == b"1030M\f":
+                pos += 6
+                break
+            m = re.match(rb"(\d+)w", data[pos:pos + 8])
+            assert m, data[pos:pos + 16]
+            pos += m.end()
+            length = int(m.group(1))
+            assert data[pos] == 0 and 1 <= data[pos + 1] <= 64
+            lines = data[pos + 1]
+            pos += 2
+            block = data[pos:pos + length - 2]
+            assert len(block) == length - 2 and length - 2 < 16350
+            pos += length - 2
+            bp = 0
+            for _ in range(lines):
+                row, bp, ref = decode_hbp_row(block, bp, ref)
+                rows.append(row)
+            assert bp == len(block)
+        pages.append(rows)
+    assert pos == len(data)
+    return pages
+
+
+def exercise_hbp(port, spool):
+    _, _, http, ipp = params(port)
+    attrs = ipp_attributes(ipp(11))
+
+    def values(name):
+        return [(tag, value) for tag, key, value in attrs if key == name.encode()]
+
+    assert values("printer-make-and-model") == [(0x41, b"Brother MFC-7420")]
+    assert values("printer-device-id") == [(0x41, b"MFG:Brother;MDL:MFC-7420;CMD:PJL,HBP;")]
+    assert values("color-supported") == [(0x22, b"\x00")]
+    assert values("print-color-mode-supported") == [(0x44, b"auto"), (0x44, b"monochrome")]
+    assert values("print-color-mode-default") == [(0x44, b"monochrome")]
+    assert values("urf-supported") == [(0x44, b"W8"), (0x44, b"RS600")]
+    assert values("printer-resolution-default") == [(0x32, pack(">IIB", 600, 600, 3))]
+    assert values("printer-resolution-supported") == [(0x32, pack(">IIB", 600, 600, 3))]
+    assert values("pwg-raster-document-type-supported") == [(0x44, b"sgray_8")]
+    assert values("pwg-raster-document-resolution-supported") == [(0x32, pack(">IIB", 600, 600, 3))]
+    assert b"Brother MFC-7420" in http("GET")
+
+    ipp(2, doc=b"Not URF", status=0x0411)
+    assert not spool.exists()
+    sample = document(hbp_page(True), hbp_page(False), hbp_page_300(), hbp_page_srgb())
+    ipp(2, attr(0x49, "document-format", "image/urf"), sample)
+    assert attr(0x23, "job-state", 9) in ipp(9, attr(0x21, "job-id", 1))
+
+    pages = decode_hbp(spool.read_bytes())
+    assert len(pages) == 4 and all(len(p) == 6816 for p in pages)
+    blank = bytes(604)
+    expected = bytearray(604)
+    for x in range(16, 817):
+        expected[x >> 3] |= 0x80 >> (x & 7)
+    assert pages[0] == [bytes(expected)] * 10 + [blank] * (6816 - 10)
+    assert pages[1] == [blank] * 6816
+    # 300 dpi rows 67, 68 and 69 appear at HBP rows 0..5 (twice each).
+    full = bytes([255]) * 604
+    bar = bytearray(604)
+    for x in range(135, 335):
+        bar[x >> 3] |= 0x80 >> (x & 7)
+    assert pages[2] == [full, full, blank, blank, bytes(bar), bytes(bar)] + [blank] * (6816 - 6)
+    # Pure green has luma 149, below the row's 200/232 thresholds but above 72/104.
+    green = bytearray(604)
+    green[:8] = bytes([0xAA]) * 8
+    assert pages[3] == [bytes(green)] + [blank] * (6816 - 1)
+    print("PASS: IPP capabilities and multi-page 600/300 dpi W8, sRGB24 URF to Brother HBP")
+
+
+def launch(exe, spool, mode, check):
+    args = [exe, str(spool)] + ([mode] if mode else [])
+    proc = subprocess.Popen(args, stdout=subprocess.PIPE, text=True)
+    try:
+        check(int(proc.stdout.readline()), spool)
+    finally:
+        proc.terminate()
+        proc.wait(timeout=5)
+
+
 if __name__ == "__main__":
-    with tempfile.TemporaryDirectory() as directory:
-        output = Path(directory) / "printer.out"
-        proc = subprocess.Popen([sys.argv[1], str(output)], stdout=subprocess.PIPE, text=True)
-        try:
-            exercise(int(proc.stdout.readline()), output)
-        finally:
-            proc.terminate()
-            proc.wait(timeout=5)
+    for mode, check in ((None, exercise), ("hbp", exercise_hbp)):
+        with tempfile.TemporaryDirectory() as directory:
+            launch(sys.argv[1], Path(directory) / "printer.out", mode, check)

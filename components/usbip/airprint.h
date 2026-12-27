@@ -38,6 +38,7 @@ class Service : public Output {
   // Owned by the worker from start() through its final USB completion.
   RequestBody job_;
   uint32_t job_generation_{};
+  bool job_hbp_{};
   usb_transfer_t *bulk_{};
 };
 

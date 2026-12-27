@@ -1,7 +1,9 @@
-// AirUSB, GPL-3.0. Apple Raster to the ESC/P-R data stream used by the L3210.
+// AirUSB, GPL-3.0. Apple Raster to the ESC/P-R data stream used by the L3210,
+// or to Brother HBP (host-based raster) for the MFC-7420.
 #include "airprint_raster.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
 #include <ctime>
 #include <memory>
@@ -18,16 +20,38 @@ static constexpr int PRINT_W = 2892, PRINT_H = 4125;
 static constexpr int MARGIN_L = 42, MARGIN_T = 42;     // 3 mm
 static constexpr size_t STAGE_CAP = 4096;
 
+// Brother HBP: the MFC-7420 engine is driven at 600 dpi. Like CUPS with the
+// brlaser PPD (HWMargins 8 8 8 16 pt) we only send the printable window
+// 4832x6816 px (604 bytes/row) cut from the 4960x7016 full A4 page at x=64,
+// y=133. A 604-byte stream prints; the earlier full-width 620-byte variant
+// stalled the printer's USB endpoint after ~16 KiB.
+static constexpr int HBP_FULL_W = 4960;
+static constexpr int HBP_W = 4832, HBP_H = 6816;
+static constexpr int HBP_X = 64, HBP_Y = 133;
+static constexpr int HBP_ROW_BYTES = HBP_W / 8;  // 604
+static constexpr size_t HBP_MAX_BLOCK = 16350;
+static constexpr int URF_LINE_MAX = HBP_FULL_W * 3 + 64;
+
 struct Job {
   Write write;
   void *arg;
   RasterResult result;
   size_t sfill{};
   uint8_t stage[STAGE_CAP];
-  uint8_t line[PAPER_W * 3 + 64];
+  uint8_t line[URF_LINE_MAX];
   uint8_t orow[PRINT_W * 3];
   uint8_t rle[PRINT_W * 3];
   uint16_t sxm[PRINT_W];
+  // Brother HBP workspace.
+  bool hbp{};
+  uint32_t raster_w{};
+  bool hbp_started{};
+  size_t hbp_block_len{};
+  unsigned hbp_block_lines{};
+  uint8_t hbp_row[HBP_ROW_BYTES];
+  uint8_t hbp_ref[HBP_ROW_BYTES];
+  uint8_t hbp_block[HBP_MAX_BLOCK];
+  uint8_t hbp_enc[8 * HBP_ROW_BYTES + 128];
 };
 
 static void flush(Job &j) {
@@ -106,6 +130,191 @@ static void job_end(Job &j) {
   emit_lit(j, "\x1b(R\x08\x00\x00REMOTE1", 3 + 2 + 1 + 7);
   emit_remote(j, "JE", (const uint8_t *)"\x00", 1);
   emit_lit(j, "\x1b\x00\x00\x00", 4);
+}
+
+// ---- Brother HBP encoder --------------------------------------------------
+// Wire format and line/block encoding were ported from brlaser
+// (https://github.com/pdewacht/brlaser, src/job.cc, src/line.cc,
+// src/block.h), Copyright 2013 Peter De Wachter. brlaser is licensed under
+// GPL-2.0-or-later, so this HBP encoder portion is likewise distributed
+// under GPL-2.0-or-later (compatible with this repository's GPL-3.0).
+
+// Absolute addressing / delta rows use value-coded overflow bytes.
+static size_t hbp_overflow(int v, uint8_t *out) {
+  size_t o = 0;
+  if (v >= 0) {
+    if (v < 255) out[o++] = uint8_t(v);
+    else {
+      do { out[o++] = 255; v -= 255; } while (v >= 255);
+      out[o++] = uint8_t(v);
+    }
+  }
+  return o;
+}
+
+static size_t hbp_substitute(int offset, const uint8_t *src, size_t bytes, uint8_t *out) {
+  const int count = int(bytes) - 1;
+  const int offset_low = offset < 15 ? offset : 15;
+  const int count_low = count < 7 ? count : 7;
+  size_t o = 0;
+  out[o++] = uint8_t((offset_low << 3) | count_low);
+  o += hbp_overflow(offset - 15, out + o);
+  o += hbp_overflow(count - 7, out + o);
+  memcpy(out + o, src, bytes);
+  o += bytes;
+  return o;
+}
+
+static size_t hbp_repeat(int offset, int count, uint8_t value, uint8_t *out) {
+  count -= 2;
+  const int offset_low = offset < 3 ? offset : 3;
+  const int count_low = count < 31 ? count : 31;
+  size_t o = 0;
+  out[o++] = uint8_t(0x80 | (offset_low << 5) | count_low);
+  o += hbp_overflow(offset - 3, out + o);
+  o += hbp_overflow(count - 31, out + o);
+  out[o++] = value;
+  return o;
+}
+
+static size_t hbp_absolute(const uint8_t *line, size_t n, uint8_t *out) {
+  bool all_zero = true;
+  for (size_t i = 0; i < n; ++i) if (line[i]) { all_zero = false; break; }
+  if (all_zero) { out[0] = 0xFF; return 1; }
+  out[0] = 1;
+  return 1 + hbp_substitute(0, line, n, out + 1);
+}
+
+static size_t hbp_delta(const uint8_t *line, const uint8_t *ref, size_t n, uint8_t *out) {
+  bool all_zero = true;
+  for (size_t i = 0; i < n; ++i) if (line[i]) { all_zero = false; break; }
+  if (all_zero) { out[0] = 0xFF; return 1; }
+  size_t o = 1, line_it = 0, ref_it = 0, end = n;
+  unsigned edits = 0;
+  while (end && line[end - 1] == ref[end - 1]) --end;
+  while (true) {
+    int offset = 0;
+    while (line_it < end && line[line_it] == ref[ref_it]) { ++line_it; ++ref_it; ++offset; }
+    if (line_it == end) break;
+    if (++edits == 254) {
+      o += hbp_substitute(offset, line + line_it, end - line_it, out + o);
+      break;
+    }
+    size_t substitute = 0;
+    if (line_it + 1 < end) {
+      size_t it1 = line_it, it2 = ref_it, next1 = line_it + 1, next2 = ref_it + 1, prev1 = line_it;
+      bool found = false;
+      while (next1 < end) {
+        if (line[it1] == ref[it2] && line[next1] == ref[next2]) { substitute = it1 - line_it; found = true; break; }
+        if (line[it1] == line[next1] && line[it1] == line[prev1]) { substitute = prev1 - line_it; found = true; break; }
+        prev1 = it1; it1 = next1; it2 = next2; ++next1; ++next2;
+      }
+      if (!found) substitute = end - line_it;
+    } else substitute = 1;
+    if (substitute) {
+      o += hbp_substitute(offset, line + line_it, substitute, out + o);
+      line_it += substitute; ref_it += substitute;
+    } else {
+      size_t repeat = 1;
+      while (line_it + repeat < end && line[line_it + repeat] == line[line_it]) ++repeat;
+      o += hbp_repeat(offset, int(repeat), line[line_it], out + o);
+      line_it += repeat; ref_it += repeat;
+    }
+  }
+  out[0] = uint8_t(edits);
+  return o;
+}
+
+static void hbp_flush_block(Job &j) {
+  if (!j.hbp_block_lines || j.result.error) return;
+  char header[24];
+  int n = snprintf(header, sizeof(header), "%uw", unsigned(j.hbp_block_len + 2));
+  if (n <= 0 || size_t(n) >= sizeof(header)) {
+    j.result.error = "HBP block header";
+    return;
+  }
+  uint8_t prefix[2] = {0, uint8_t(j.hbp_block_lines)};
+  emit(j, reinterpret_cast<const uint8_t *>(header), size_t(n));
+  emit(j, prefix, sizeof(prefix));
+  emit(j, j.hbp_block, j.hbp_block_len);
+  j.hbp_block_len = 0;
+  j.hbp_block_lines = 0;
+}
+
+static void hbp_append_row(Job &j) {
+  if (j.result.error) return;
+  if (j.hbp_block_lines >= 64) hbp_flush_block(j);
+  if (j.result.error) return;
+  bool absolute = j.hbp_block_lines == 0;
+  size_t encoded = absolute ? hbp_absolute(j.hbp_row, HBP_ROW_BYTES, j.hbp_enc)
+                            : hbp_delta(j.hbp_row, j.hbp_ref, HBP_ROW_BYTES, j.hbp_enc);
+  if (!absolute && j.hbp_block_len + encoded >= HBP_MAX_BLOCK) {
+    hbp_flush_block(j);
+    if (j.result.error) return;
+    encoded = hbp_absolute(j.hbp_row, HBP_ROW_BYTES, j.hbp_enc);
+    absolute = true;
+  }
+  if (j.hbp_block_len + encoded >= HBP_MAX_BLOCK) {
+    j.result.error = "HBP block overflow";
+    return;
+  }
+  memcpy(j.hbp_block + j.hbp_block_len, j.hbp_enc, encoded);
+  j.hbp_block_len += encoded;
+  ++j.hbp_block_lines;
+  memcpy(j.hbp_ref, j.hbp_row, HBP_ROW_BYTES);
+}
+
+// Mono conversion matching the validated firmware: 4x4 ordered dithering at
+// 600 dpi. Dark pixels become 1 bits; all-zero lines are blank-line commands.
+static void hbp_make_row(Job &j, int stride, uint32_t dpi, int r) {
+  static const uint8_t bayer[4][4] = {{0, 8, 2, 10}, {12, 4, 14, 6}, {3, 11, 1, 9}, {15, 7, 13, 5}};
+  const uint8_t *pat = bayer[(HBP_Y + r) & 3];
+  uint8_t *dst = j.hbp_row;
+  memset(dst, 0, HBP_ROW_BYTES);
+  if (stride == 1) {
+    for (int x = 0; x < HBP_W; ++x) {
+      uint32_t sx = (uint32_t(HBP_X + x) * dpi + 300) / 600;
+      if (sx >= j.raster_w) sx = j.raster_w - 1;
+      if (j.line[sx] < pat[(HBP_X + x) & 3] * 16u + 8u)
+        dst[x >> 3] |= uint8_t(0x80u >> (x & 7));
+    }
+  } else {
+    for (int x = 0; x < HBP_W; ++x) {
+      uint32_t sx = (uint32_t(HBP_X + x) * dpi + 300) / 600;
+      if (sx >= j.raster_w) sx = j.raster_w - 1;
+      const uint8_t *s = j.line + size_t(sx) * 3;
+      const unsigned gray = (77u * s[0] + 150u * s[1] + 29u * s[2] + 128u) >> 8;
+      if (gray < pat[(HBP_X + x) & 3] * 16u + 8u)
+        dst[x >> 3] |= uint8_t(0x80u >> (x & 7));
+    }
+  }
+}
+
+static void hbp_job_header(Job &j) {
+  if (j.hbp_started) return;
+  static const uint8_t zeros[128] = {};
+  emit(j, zeros, sizeof(zeros));
+  static const char head[] = "\033%-12345X@PJL\n@PJL JOB NAME=\"IPP\"\n";
+  emit_lit(j, head, sizeof(head) - 1);
+  static const char setup[] =
+      "\033%-12345X@PJL\n"
+      "@PJL SET RAS1200MODE = FALSE\n"
+      "@PJL SET RESOLUTION = 600\n"
+      "@PJL SET ECONOMODE = OFF\n"
+      "@PJL SET SOURCETRAY = AUTO\n"
+      "@PJL SET MEDIATYPE = PLAIN\n"
+      "@PJL SET PAPER = A4\n"
+      "@PJL SET PAGEPROTECT = AUTO\n"
+      "@PJL SET ORIENTATION = PORTRAIT\n"
+      "@PJL ENTER LANGUAGE = PCL\n"
+      "\033E\033&l1X";
+  emit_lit(j, setup, sizeof(setup) - 1);
+  j.hbp_started = true;
+}
+
+static void hbp_job_end(Job &j) {
+  static const char footer[] = "\033%-12345X@PJL\n@PJL EOJ NAME=\"IPP\"\n\033%-12345X\n";
+  emit_lit(j, footer, sizeof(footer) - 1);
 }
 
 // Epson row RLE over 3-byte pixels. Returns the
@@ -210,6 +419,7 @@ static const char *walk(Input in, Job &j, bool output) {
   if (!header || memcmp(header, "UNIRAST\0", 8)) return "expected Apple Raster";
   const uint32_t count = be32(header + 8);
   const bool unspecified = count == 0 || count == UINT32_MAX;
+  const bool hbp = j.hbp;
   uint32_t page = 0;
   while (in.left) {
     if ((!unspecified && page >= count) || page >= 200) return "unexpected page count";
@@ -218,18 +428,27 @@ static const char *walk(Input in, Job &j, bool output) {
     const uint32_t width = be32(ph + 12), height = be32(ph + 16), dpi = be32(ph + 20);
     if (!((ph[0] == 8 && ph[1] == 0) || (ph[0] == 24 && ph[1] == 1))) return "expected W8 or sRGB24";
     if (ph[2] > 1) return "expected one-sided raster";
-    if (dpi != 300 && dpi != 360) return "expected 300 or 360 dpi";
+    if (hbp ? (dpi != 300 && dpi != 360 && dpi != 600) : (dpi != 300 && dpi != 360))
+      return hbp ? "expected 300, 360 or 600 dpi" : "expected 300 or 360 dpi";
     // Allow a few pixels for the different rounding used by CUPS and iOS.
     const uint32_t w = (2100 * dpi + 127) / 254, h = (2970 * dpi + 127) / 254;
     if (width < w - 6 || width > w + 6 || height < h - 6 || height > h + 6)
       return "expected A4 portrait raster";
     if (output) {
-      if (page == 0) job_header(j, 1);
-      else emit_cmd(j, 'p', "sttp", nullptr, 0);
-      for (int x = 0; x < PRINT_W; ++x) j.sxm[x] = (x + MARGIN_L) * dpi / 360;
+      if (hbp) {
+        if (page == 0) hbp_job_header(j);
+        emit_lit(j, "\033*b1030m", 8);
+        j.hbp_block_len = 0;
+        j.hbp_block_lines = 0;
+      } else {
+        if (page == 0) job_header(j, 1);
+        else emit_cmd(j, 'p', "sttp", nullptr, 0);
+        for (int x = 0; x < PRINT_W; ++x) j.sxm[x] = (x + MARGIN_L) * dpi / 360;
+      }
+      j.raster_w = width;
     }
     const int stride = ph[0] / 8;
-    uint32_t y = 0;
+    uint32_t y = 0, out_r = 0;
 #ifdef ESP_PLATFORM
     uint32_t groups = 0;
 #endif
@@ -238,19 +457,49 @@ static const char *walk(Input in, Job &j, bool output) {
       if (!encoded || *encoded + 1u > height - y ||
           !decode_row(in, output ? j.line : nullptr, width, stride)) return "incomplete raster row";
       const int repeat = *encoded + 1;
-      if (output) render(j, stride, y, repeat, dpi);
+      if (output) {
+        if (hbp) {
+          // Map each 600 dpi output row in the printable window to its source
+          // row. 600 dpi URF passes through; 300/360 dpi is nearest-neighbour
+          // scaled to 600 dpi. Repeated source rows are emitted without
+          // decoding them again.
+          const uint32_t src_end = y + repeat;
+          while (out_r < HBP_H) {
+            const uint32_t src = ((HBP_Y + out_r) * dpi + 300) / 600;
+            if (src >= src_end) break;
+            if (src >= y) {
+              hbp_make_row(j, stride, dpi, int(out_r));
+              hbp_append_row(j);
+              if (j.result.error) return j.result.error;
+              ++j.result.rows;
+            }
+            ++out_r;
+          }
+        } else {
+          render(j, stride, y, repeat, dpi);
+        }
+      }
       if (j.result.error) return j.result.error;
       y += repeat;
 #ifdef ESP_PLATFORM
       if ((++groups & (output ? 7u : 127u)) == 0) vTaskDelay(1);
 #endif
     }
+    if (hbp && output && out_r != HBP_H) return "incomplete HBP raster";
     ++page;
-    if (output) page_end(j, in.left != 0);
+    if (output) {
+      if (hbp) {
+        hbp_flush_block(j);
+        emit_lit(j, "1030M\f", 6);
+      } else {
+        page_end(j, in.left != 0);
+      }
+    }
   }
   if (!page || (!unspecified && count != page)) return "missing page";
   if (output) {
-    job_end(j);
+    if (hbp) hbp_job_end(j);
+    else job_end(j);
     flush(j);
     if (!j.result.error) j.result.pages = page;
   }
@@ -258,13 +507,14 @@ static const char *walk(Input in, Job &j, bool output) {
 }
 }  // namespace
 
-RasterResult print_raster(const uint8_t *data, size_t size, Write write, void *arg) {
+RasterResult print_raster(const uint8_t *data, size_t size, Write write, void *arg, bool hbp) {
   if (!data || !write) return {0, 0, 0, "missing document or USB sink"};
   // The supplied ESP-IDF configuration puts these large allocations in PSRAM.
   std::unique_ptr<Job> j(new (std::nothrow) Job);
   if (!j) return {0, 0, 0, "no raster workspace"};
   j->write = write;
   j->arg = arg;
+  j->hbp = hbp;
   j->result.error = walk({data, size}, *j, false);
   if (!j->result.error) j->result.error = walk({data, size}, *j, true);
   return j->result;
