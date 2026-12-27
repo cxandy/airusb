@@ -238,8 +238,10 @@ over the network, iPhone AirPrint keeps working, and jobs from both sides are
 simply serialized by the printer itself. Use the USB/IP modes only when you
 need PC scanning (a scan session borrows the device; "卸载 / 还原本机" returns
 it). `--uninstall` also removes the network queue and its `AirUSB_Board` port.
-The Windows test page printed through this path on the bench MFC-7420 while
-the board still served IPP on 631.
+The modes can be switched in either order: USB/IP mode always shares and
+bridges the USB queue and unshares the network queue automatically, so both
+queues can coexist on the PC. The Windows test page printed through this path
+on the bench MFC-7420 while the board still served IPP on 631.
 
 For scripted use, `AirUSB-Setup.exe --install` (add `--no-airprint` for PC-only,
 `--server <ip>` for a specific board), `--attach`, `--net-print` (add

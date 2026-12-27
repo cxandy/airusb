@@ -557,6 +557,10 @@ def register_airprint_task(printer):
     if not getattr(sys, "frozen", False):
         raise RuntimeError("Scheduled task requires the packaged exe")
     tr = f'"{exe}" --bridge --printer "{printer}" --name "AirUSB {printer}" --port 631'
+    # Stop a bridge instance left over from a previous install first: the
+    # printer name may have changed (network queue vs USB queue), and the old
+    # process would otherwise keep holding TCP 631 with stale arguments.
+    run(["schtasks", "/End", "/TN", TASK_NAME], timeout=10)
     r = run(["schtasks", "/Create", "/TN", TASK_NAME, "/TR", tr,
              "/SC", "ONLOGON", "/RL", "HIGHEST", "/F"], timeout=15)
     if r.returncode != 0:
@@ -586,10 +590,16 @@ def register_airprint_task(printer):
 
 
 def share_printer(printer):
+    # In USB/IP mode the shared queue must be the USB one: release the share
+    # name from any other AirUSB queue (e.g. the RAW 9100 queue created by
+    # --net-print) so the SMB share name is not held by the wrong printer.
     r = run(["powershell", "-NoProfile", "-Command", PS_UTF8 +
+             f"Get-Printer | Where-Object {{$_.Name -ne {ps_quote(printer)} -and $_.Shared "
+             f"-and $_.ShareName -eq {ps_quote(SHARE_NAME)}}} | "
+             "ForEach-Object {Set-Printer -Name $_.Name -Shared $false}; "
              f"if(Get-Printer -Name {ps_quote(printer)} -ErrorAction SilentlyContinue)"
              f"{{Set-Printer -Name {ps_quote(printer)} -Shared $true -ShareName {ps_quote(SHARE_NAME)}}}"],
-            timeout=15)
+            timeout=20)
     return r.returncode == 0
 
 
@@ -615,17 +625,37 @@ def is_virtual_printer(name):
     return any(k in lowered for k in ("print to pdf", "xps", "fax", "onenote", "fineprint", "send to"))
 
 
+def is_usb_queue(p):
+    """True for a printer queue that sits on a USB port (the attached device)."""
+    port = str(p.get("PortName") or "")
+    return port.upper().startswith("USB") and port != NET_PORT_NAME
+
+
 def wait_for_printer(before_names, timeout=30, say=LOG.info):
-    """Pick the Brother/AirUSB queue, waiting only when Windows still has to create it."""
+    """Pick the Brother/AirUSB USB queue, waiting only when Windows still has to create it."""
     def preferred(items):
-        hits = [p for p in items if "brother" in p["Name"].lower() or "airusb" in p["Name"].lower()]
-        return (hits or items or [None])[0]
+        # USB/IP mode must use the queue Windows created for the attached USB
+        # device. The RAW 9100 queue from --net-print ("Brother MFC-7420
+        # (AirUSB)" on AirUSB_Board) also matches by name, but sharing or
+        # bridging it would route jobs back to the board that is currently
+        # owned by USB/IP.
+        hits = [p for p in items
+                if ("brother" in p["Name"].lower() or "airusb" in p["Name"].lower())
+                and str(p.get("PortName") or "") != NET_PORT_NAME]
+        if not hits:
+            return None
+        for bucket in (
+            [p for p in hits if is_usb_queue(p)],
+            hits,
+        ):
+            if bucket:
+                return bucket[0]
+        return None
 
     # Re-install / reconnect: the queue may already exist from a previous attach,
     # in which case there is nothing to wait for.
     current = printers()
-    known = next((p for p in current if p["Name"] in before_names
-                  and ("brother" in p["Name"].lower() or "airusb" in p["Name"].lower())), None)
+    known = preferred([p for p in current if p["Name"] in before_names])
     if known:
         return known["Name"]
     deadline = time.time() + timeout
@@ -642,7 +672,9 @@ def wait_for_printer(before_names, timeout=30, say=LOG.info):
             say("→ 等待 Windows 识别打印机 ...")
             announced = True
         time.sleep(1.5)
-    usable = [p for p in current if not is_virtual_printer(p["Name"])]
+    usable = [p for p in current if not is_virtual_printer(p["Name"])
+              and str(p.get("PortName") or "") != NET_PORT_NAME]
+    usable.sort(key=lambda p: 0 if is_usb_queue(p) else 1)
     return usable[0]["Name"] if usable else ""
 
 
