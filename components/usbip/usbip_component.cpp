@@ -2278,6 +2278,7 @@ void USBIPComponent::dump_config() {
   ESP_LOGCONFIG(TAG, "  Port: %d", this->port_);
 #ifdef USE_USBIP_AIRPRINT
   ESP_LOGCONFIG(TAG, "  AirPrint: Epson ESC/P-R or Brother HBP, A4");
+  ESP_LOGCONFIG(TAG, "  RAW 9100: unidirectional passthrough for printers");
 #endif
 #ifdef USE_USBIP_AIRPLAY
   ESP_LOGCONFIG(TAG, "  AirPlay receiver: %s", "enabled");
@@ -2493,7 +2494,7 @@ bool USBIPComponent::handle_import_request_() {
   bool success = has_device && (strcmp(busid, "1-1") == 0);
 #ifdef USE_USBIP_AIRPRINT
   if (success && !airprint::Service::get().claim_usbip()) {
-    ESP_LOGW(TAG, "AirPrint is using the printer");
+    ESP_LOGW(TAG, "Printer is busy (AirPrint or RAW 9100)");
     success = false;
   }
 #endif

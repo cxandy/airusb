@@ -144,14 +144,14 @@ discovery enabled, then use the desired profile in place of `airusb.yaml`
 
 | Profile | What to plug in | What to expect |
 |---|---|---|
-| [airusb-airprint.yaml](airusb-airprint.yaml) | Epson ESC/P-R or Brother HBP USB printer | A4 printing through the system print dialog |
+| [airusb-airprint.yaml](airusb-airprint.yaml) | Epson ESC/P-R or Brother HBP USB printer, or any printer for RAW 9100 | A4 printing through the system print dialog, plus a RAW 9100 (JetDirect) port |
 | [airusb-airplay.yaml](airusb-airplay.yaml) | USB Audio Class 1 speaker or DAC | AirPlay 1 audio with the receiver requirements below |
 | [airusb-apple.yaml](airusb-apple.yaml) | Either device, one at a time | The board advertises the service for the attached device |
 
 The standard and SuperMini profiles leave both services out. USB/IP stays
 available in all three optional builds. Detach a PC using the printer before
-printing with AirPrint. An active print job blocks new USB/IP imports until
-the job finishes. [Importing a speaker on Linux](#use-it-from-linux) pauses
+printing with AirPrint or RAW 9100. An active print job blocks new USB/IP
+imports until the job finishes. [Importing a speaker on Linux](#use-it-from-linux) pauses
 AirPlay. The receiver returns about three seconds after the PC detaches.
 
 ### AirPrint
@@ -175,6 +175,20 @@ renders PDFs and images; the board converts Apple Raster to ESC/P-R or HBP.
 A completed job means the USB printer accepted the data. Use USB/IP with the
 manufacturer's driver for scanning or other paper sizes, and detach it before
 printing.
+
+**RAW 9100 (JetDirect / AppSocket).** The same `airusb-airprint.yaml` build
+also listens on TCP 9100 and forwards the received bytes unmodified to the
+attached printer interface, so any Printer Class USB device (PCL, PostScript,
+ESC/P-R, Brother HBP, label printers, plain text) can be used as a RAW network
+printer from Windows, macOS or Linux with the manufacturer's driver. RAW is
+available even when the printer's IEEE-1284 ID does not match an AirPrint
+converter, and it is advertised as `_pdl-datastream._tcp` (`rp=raw`). The
+channel is unidirectional: there is no PJL back-channel or status readback,
+and a job only starts when neither USB/IP nor an AirPrint job owns the port
+(concurrent jobs are rejected). Add the printer as "Raw" / "JetDirect-Socket"
+port 9100 and disable bidirectional support in the driver when it asks. This
+passes the driver's own printer language through; A4 raster conversion and
+iPhone/iPad printing stay with AirPrint above.
 
 ### AirPlay 1 audio
 
@@ -372,6 +386,10 @@ disables interrupts during packets.
   [`ls_usb_hid`](components/ls_usb_hid/README.md) component.
 - **2.4 GHz Wi-Fi only** (an ESP32-S3 limitation). Expect up to about
   400 KB/s, depending on signal and congestion.
+- **RAW 9100 is unidirectional and trusted-LAN only.** It forwards bytes
+  verbatim to the printer without parsing jobs, authentication or encryption;
+  driver status queries and PJL back-channel reads are not answered. Only one
+  of USB/IP, AirPrint (IPP 631) and RAW 9100 can own the printer at a time.
 - Use only on a trusted LAN. USB/IP and IPP have no authentication or
   encryption. The audio receiver has no pairing or sender access controls.
 

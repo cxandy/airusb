@@ -28,6 +28,7 @@ _AIRPLAY_FILES = (
 _AIRPRINT_FILES = (
     "airprint.cpp", "airprint.h", "airprint_ipp.cpp", "airprint_ipp.h",
     "airprint_raster.cpp", "airprint_raster.h", "airprint_http.cpp", "airprint_http.h",
+    "airprint_raw.cpp", "airprint_raw.h",
 )
 
 

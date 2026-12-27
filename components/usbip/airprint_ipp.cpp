@@ -397,33 +397,57 @@ void job_attributes(Response &r, const Printer &p, int32_t id, State state) {
 }
 }  // namespace
 
-bool identify(const char *id, const char *hostname, const uint8_t mac[6], Printer &p) {
-  p = {};
-  bool escpr = false, hbp = false;
-  View fields(id);
+namespace {
+void parse_id(const char *id, Printer &p, bool *escpr, bool *hbp) {
+  if (escpr) *escpr = false;
+  if (hbp) *hbp = false;
+  View fields(id ? id : "");
   while (!fields.empty()) {
     View value = next(fields, ';');
     View name = next(value, ':');
     value = trim(value);
+    if (value.empty()) continue;
     if (equal(name, "MFG") || equal(name, "MANUFACTURER")) copy_field(p.make, value);
-    if (equal(name, "MDL") || equal(name, "MODEL")) copy_field(p.model, value);
-    if (equal(name, "CMD") || equal(name, "COMMAND SET")) {
+    else if (equal(name, "MDL") || equal(name, "MODEL")) copy_field(p.model, value);
+    else if ((escpr || hbp) && (equal(name, "CMD") || equal(name, "COMMAND SET"))) {
       while (!value.empty()) {
         View cmd = next(value, ',');
-        if (equal(cmd, "ESCPR1")) escpr = true;
-        else if (equal(cmd, "HBP")) hbp = true;
+        if (equal(cmd, "ESCPR1")) {
+          if (escpr) *escpr = true;
+        } else if (equal(cmd, "HBP")) {
+          if (hbp) *hbp = true;
+        }
       }
     }
   }
-  // HBP is Brother's host-based raster language (validated on the MFC-7420).
-  if (escpr && !strcasecmp(p.make, "EPSON") && p.model[0]) p.kind = PrinterKind::Escpr;
-  else if (hbp && p.make[0] && p.model[0]) p.kind = PrinterKind::Hbp;
-  else return false;
-  if (!strncasecmp(p.model, p.make, strlen(p.make))) copy_field(p.description, p.model);
+}
+
+void finish_printer(Printer &p, const char *hostname, const uint8_t mac[6]) {
+  if (!p.model[0]) copy_field(p.model, View("USB Printer"));
+  if (!p.make[0] || !strncasecmp(p.model, p.make, strlen(p.make))) copy_field(p.description, View(p.model));
   else snprintf(p.description, sizeof(p.description), "%s %s", p.make, p.model);
   snprintf(p.uri, sizeof(p.uri), "ipp://%s.local:631/ipp/print", hostname);
   snprintf(p.uuid, sizeof(p.uuid), "urn:uuid:41757355-4200-3000-8000-%02x%02x%02x%02x%02x%02x",
            mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+}
+}  // namespace
+
+void describe(const char *id, const char *hostname, const uint8_t mac[6], Printer &p) {
+  p = {};
+  parse_id(id, p, nullptr, nullptr);
+  finish_printer(p, hostname, mac);
+}
+
+bool identify(const char *id, const char *hostname, const uint8_t mac[6], Printer &p) {
+  p = {};
+  bool escpr = false, hbp = false;
+  parse_id(id, p, &escpr, &hbp);
+  // HBP is Brother's host-based raster language (validated on the MFC-7420).
+  if (escpr && !strcasecmp(p.make, "EPSON") && p.model[0]) p.kind = PrinterKind::Escpr;
+  else if (hbp && p.make[0] && p.model[0]) p.kind = PrinterKind::Hbp;
+  else return false;
+  p.airprint_supported = true;
+  finish_printer(p, hostname, mac);
   return true;
 }
 
