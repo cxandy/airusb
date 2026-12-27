@@ -19,6 +19,7 @@ The board can also run [AirPrint and AirPlay 1 audio](#airprint-and-airplay-expe
 | Device | Type | Status |
 |---|---|---|
 | Epson L3210 | Ink-tank printer + scanner | ✅ print and scan |
+| Brother MFC-7420 | Monochrome laser printer + scanner | ✅ AirPrint (HBP) print and USB/IP; scan via USB/IP |
 | Xprinter XP-420B | Thermal label printer | ✅ |
 | USB audio DAC (001f:0b21) | USB sound card | ✅ playback (experimental) |
 | USB headset | Audio | ✅ playback (experimental) |
@@ -143,7 +144,7 @@ discovery enabled, then use the desired profile in place of `airusb.yaml`
 
 | Profile | What to plug in | What to expect |
 |---|---|---|
-| [airusb-airprint.yaml](airusb-airprint.yaml) | Epson ESC/P-R USB printer | A4 printing through the system print dialog |
+| [airusb-airprint.yaml](airusb-airprint.yaml) | Epson ESC/P-R or Brother HBP USB printer | A4 printing through the system print dialog |
 | [airusb-airplay.yaml](airusb-airplay.yaml) | USB Audio Class 1 speaker or DAC | AirPlay 1 audio with the receiver requirements below |
 | [airusb-apple.yaml](airusb-apple.yaml) | Either device, one at a time | The board advertises the service for the attached device |
 
@@ -155,17 +156,25 @@ AirPlay. The receiver returns about three seconds after the PC detaches.
 
 ### AirPrint
 
-With the printer attached, choose the Epson entry in the Mac or iOS print
-dialog and select A4 plain paper. A Mac printed successfully on an Epson
-L3210 in the bench test. Other Epson models with `ESCPR1` in their USB device
-ID are candidates. The board checks that ID before advertising a printer.
+With the printer attached, choose its entry in the Mac, iPhone or iPad print
+dialog and select A4 plain paper. The board reads the IEEE 1284 device ID at
+enumeration and advertises only the capabilities of the attached printer:
 
-- Supports one-sided A4 in color or grayscale, 300 or 360 dpi, with 3 mm margins.
-- Accepts one Apple Raster (`image/urf`) document per job, up to 6 MiB of
-  compressed data and 200 pages. Only one job is active at a time.
-- The sender renders PDFs and images. The board converts Apple Raster to
-  ESC/P-R. A completed job means the USB printer accepted the data.
-- Use USB/IP with the manufacturer's driver for scanning or other paper sizes.
+- **Epson ESC/P-R** (`ESCPR1`, e.g. L3210): one-sided A4 in color or
+  grayscale, 300 or 360 dpi, with 3 mm margins. A Mac printed successfully on
+  an L3210 in the bench test.
+- **Brother HBP** (`CMD:PJL,HBP`, e.g. MFC-7420): one-sided A4 monochrome at
+  600 dpi using the brlaser-compatible 4832×6816 px printable window. This
+  wire format and crop were physically verified on an MFC-7420 in the
+  WiFi-PrintServer validation build. Other Brother models that report HBP are
+  candidates; the MFC-7420's non-standard device-ID length prefix is handled.
+
+Each job accepts one Apple Raster (`image/urf`) document of up to 6 MiB of
+compressed data and 200 pages; only one job is active at a time. The sender
+renders PDFs and images; the board converts Apple Raster to ESC/P-R or HBP.
+A completed job means the USB printer accepted the data. Use USB/IP with the
+manufacturer's driver for scanning or other paper sizes, and detach it before
+printing.
 
 ### AirPlay 1 audio
 
@@ -202,8 +211,9 @@ or Apple account is required.
 
 The Linux connector tests simulate Bonjour discovery, audio selection and
 repeat connections without loading a driver or changing any USB bindings.
-The print tests inspect Epson output, including every pixel of the colored
-test bands. The audio tests compare samples from encrypted Apple Lossless
+The print tests inspect Epson output pixel by pixel, including the colored
+test bands, and independently decode multi-page Brother HBP block streams
+against the expected 604-byte rows. The audio tests compare samples from encrypted Apple Lossless
 and L16 streams, exercise the 48 kHz converter and simulate packet loss,
 reordering and a 350 ms delivery pause.
 The physical bench tests used separate print and audio builds. The combined
@@ -256,11 +266,12 @@ on the board's web page.
 
 ### Print from iPhone / iPad (AirPrint via the Windows PC)
 
-iOS has no USB/IP client, and the firmware's optional AirPrint profile only
-supports Epson ESC/P-R printers. For any other USB printer (e.g. a Brother
-MFC-7420 with a host-based driver), a small AirPrint bridge in
-[`tools/windows/`](tools/windows) lets the iPhone print through the PC's
-installed printer driver:
+The `airusb-airprint.yaml` and `airusb-apple.yaml` builds print directly from
+iPhone and iPad for Epson ESC/P-R and Brother HBP printers (including the
+MFC-7420), with no PC involved. For other USB printers, or while running the
+standard `airusb.yaml` firmware without native AirPrint, a small AirPrint
+bridge in [`tools/windows/`](tools/windows) lets the iPhone print through the
+PC's installed printer driver:
 
 ```powershell
 .\tools\windows\start-airprint-bridge.ps1

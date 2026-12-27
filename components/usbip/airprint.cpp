@@ -36,11 +36,28 @@ bool read_id(usb_host_client_handle_t client, usb_device_handle_t dev, uint8_t i
   bool supported = false;
   if (control.submit(client, 2000) && t->actual_num_bytes > 10) {
     const uint8_t *p = t->data_buffer + 8;
-    // IEEE 1284 includes its two-byte big-endian length in the count.
-    const int length = std::min((p[0] << 8) | p[1], t->actual_num_bytes - 8);
-    if (length > 2 && length <= 255) {
+    const size_t got = size_t(t->actual_num_bytes) - 8;
+    // IEEE 1284 normally starts with a two-byte big-endian length. Some
+    // devices (e.g. Brother MFC-7420) return a bogus prefix instead, so skip
+    // any leading bytes up to the first known ID field.
+    size_t start = 0;
+    if (got >= 2) {
+      const unsigned declared = (unsigned(p[0]) << 8) | p[1];
+      if (declared == got - 2 || declared == got) start = 2;
+    }
+    if (!start) {
+      for (size_t k = 0; k + 4 <= got && k < 16; ++k) {
+        if (!memcmp(p + k, "MFG:", 4) || !memcmp(p + k, "MDL:", 4) ||
+            (k + 13 <= got && !memcmp(p + k, "MANUFACTURER:", 13))) {
+          start = k;
+          break;
+        }
+      }
+    }
+    const size_t length = std::min(got - start, size_t(255));
+    if (start < got && length > 3) {
       char id[256]{};
-      memcpy(id, p + 2, length - 2);
+      memcpy(id, p + start, length);
       uint8_t mac[6];
       if (esp_read_mac(mac, ESP_MAC_WIFI_STA) == ESP_OK)
         supported = identify(id, App.get_name().c_str(), mac, printer);
@@ -50,12 +67,13 @@ bool read_id(usb_host_client_handle_t client, usb_device_handle_t dev, uint8_t i
 }
 
 bool advertise(const Printer &p) {
+  const bool hbp = p.kind == PrinterKind::Hbp;
   char product[52];
   snprintf(product, sizeof(product), "(%s)", p.model);
   mdns_txt_item_t txt[] = {
       {"txtvers", "1"}, {"qtotal", "1"}, {"rp", "ipp/print"}, {"ty", p.description},
-      {"product", product}, {"pdl", FORMATS}, {"URF", URF}, {"kind", "document"},
-      {"Color", "T"}, {"Duplex", "F"}, {"Scan", "F"}, {"Fax", "F"}, {"priority", "50"},
+      {"product", product}, {"pdl", FORMATS}, {"URF", hbp ? URF_HBP : URF}, {"kind", "document"},
+      {"Color", hbp ? "F" : "T"}, {"Duplex", "F"}, {"Scan", "F"}, {"Fax", "F"}, {"priority", "50"},
       {"usb_MFG", p.make}, {"usb_MDL", p.model}, {"PaperMax", "legal-A4"}, {"Copies", "F"},
       {"Transparent", "T"}, {"Binary", "T"}, {"note", "AirUSB"}, {"UUID", p.uuid + 9},
   };
@@ -79,9 +97,9 @@ Service &Service::get() {
 }
 
 void Service::device_added(usb_host_client_handle_t client, usb_device_handle_t dev, const USBDevice &info) {
-  if (info.vid != 0x04b8) return;
   // Use only a bulk OUT endpoint belonging to the printer interface. A
   // multifunction device can also expose a scanner with its own bulk pipes.
+  // Capability comes from the IEEE-1284 device ID (ESC/P-R or Brother HBP).
   for (unsigned i = 0; i < info.num_interfaces && i < 8; i++) {
     const auto &iface = info.interfaces[i];
     if (iface.interface_class != 7) continue;
@@ -91,7 +109,7 @@ void Service::device_added(usb_host_client_handle_t client, usb_device_handle_t 
           (ep.address & 0x80) || !ep.address) continue;
       Printer p;
       if (!read_id(client, dev, iface.interface_number, p)) {
-        ESP_LOGI(TAG, "No supported ESC/P-R printer ID. USB/IP remains available.");
+        ESP_LOGI(TAG, "No supported AirPrint printer ID. USB/IP remains available.");
         return;
       }
       std::lock_guard<std::mutex> lock(mutex_);
@@ -164,6 +182,7 @@ bool Service::start(RequestBody &body, uint32_t generation) {
   std::lock_guard<std::mutex> lock(mutex_);
   if (!dev_ || generation != generation_ || !port_.claim(Port::Owner::PRINTER)) return false;
   job_generation_ = generation;
+  job_hbp_ = printer_.kind == PrinterKind::Hbp;
   job_ = std::move(body);
   if (xTaskCreatePinnedToCore([](void *ctx) {
         static_cast<Service *>(ctx)->print_();
@@ -182,7 +201,7 @@ void Service::print_() {
     auto write = [](void *ctx, const uint8_t *bytes, size_t n) {
       return static_cast<Service *>(ctx)->write_(bytes, n);
     };
-    auto result = print_raster(job_.data.get() + job_.offset, job_.size - job_.offset, write, this);
+    auto result = print_raster(job_.data.get() + job_.offset, job_.size - job_.offset, write, this, job_hbp_);
     usb_host_transfer_free(bulk_);
     bulk_ = nullptr;
     ok = !result.error;

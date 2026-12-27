@@ -1,4 +1,4 @@
-# AirPrint for supported Epson ESC/P-R USB printers. A4, 8 MB PSRAM.
+# AirPrint for supported Epson ESC/P-R and Brother HBP USB printers. A4, 8 MB PSRAM.
 packages:
   base: !include airusb.yaml
 
