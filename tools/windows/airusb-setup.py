@@ -75,6 +75,46 @@ def elevate():
         LOG.warning("elevation cancelled or failed (ShellExecuteW=%s)", rc)
 
 
+WORK_LOCK_NAME = "Local\\AirUSB-Setup-Work"
+
+
+def acquire_work_lock():
+    """Cross-process lock so two installer windows/flows never fight over USB/IP.
+
+    Returns an opaque handle on success or None when another AirUSB installer
+    task is already running in this user session.
+    """
+    if os.name != "nt":
+        return 0
+    try:
+        k32 = ctypes.windll.kernel32
+        create = k32.CreateMutexW
+        create.restype = ctypes.c_void_p
+        create.argtypes = [ctypes.c_void_p, ctypes.c_bool, ctypes.c_wchar_p]
+        k32.SetLastError(0)
+        handle = create(None, False, WORK_LOCK_NAME)
+        if not handle:
+            return 0
+        if k32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
+            k32.CloseHandle.argtypes = [ctypes.c_void_p]
+            k32.CloseHandle(handle)
+            return None
+        return handle
+    except Exception:
+        LOG.warning("cannot create work lock; continuing without it", exc_info=True)
+        return 0
+
+
+def release_work_lock(handle):
+    if handle:
+        try:
+            k32 = ctypes.windll.kernel32
+            k32.CloseHandle.argtypes = [ctypes.c_void_p]
+            k32.CloseHandle(handle)
+        except Exception:
+            pass
+
+
 def attach_parent_console():
     """Let the windowed exe print CLI results to the calling terminal, if any."""
     if sys.stdout is not None or os.name != "nt":
@@ -391,7 +431,10 @@ def clean_pc_session(say=LOG.info):
     """Clean stale PC-side sessions BEFORE touching the board."""
     say("① 清理本机残留 USB/IP 会话 ...")
     if USBIP.exists():
-        for port in usbip_imported_ports() or [1]:
+        # Only detach ports that are actually attached. `usbip detach -p 1` on
+        # an empty host can wait on the driver for seconds, which made cleanup
+        # look like a hang when nothing was attached.
+        for port in usbip_imported_ports():
             run([str(USBIP), "detach", "-p", str(port)], timeout=6)
     kill_orphan_usbip(say)
 
@@ -408,7 +451,7 @@ def reenumerate_usb(server, say=LOG.info):
     return False
 
 
-def try_attach(server, bus_id="1-1", say=LOG.info, timeout=20):
+def try_attach(server, bus_id="1-1", say=LOG.info, timeout=30):
     """Run usbip attach with a short timeout; always kill its process tree on timeout."""
     try:
         proc = subprocess.Popen(
@@ -470,8 +513,14 @@ def attach_board(server=None, bus_id="1-1", status=None):
     if rssi is not None and rssi < -65:
         say(f"⚠ Wi-Fi 信号较弱（{rssi} dBm），建议将板子靠近路由器")
 
-    # 3. USB device enumerated / exported
-    ok, out = usbip_list(server)
+    # 3. USB device enumerated / exported (retry briefly before power-cycling)
+    ok, out = False, ""
+    for attempt in range(3):
+        ok, out = usbip_list(server)
+        if ok and bus_id in out:
+            break
+        if attempt < 2:
+            time.sleep(1.5)
     if ok and bus_id in out:
         dev = next((l.strip() for l in out.splitlines() if bus_id in l), bus_id)
         say(f"③ 打印机已枚举：{dev}")
@@ -489,10 +538,14 @@ def attach_board(server=None, bus_id="1-1", status=None):
         if not reenumerate_usb(server, say):
             raise RuntimeError(f"重新枚举后仍未导出打印机，请查看板子状态页 http://{server}/")
         if not try_attach(server, bus_id, say):
-            raise RuntimeError(f"连接打印机失败：请查看 http://{server}/ 与 {LOG_FILE}")
+            raise RuntimeError("连接打印机失败：请查看 "
+                               f"http://{server}/ 与 {LOG_FILE}；"
+                               "如果这里反复超时，请重启电脑后重新运行安装器")
 
-    run([str(USBIP), "port", "--stash", "1"], timeout=10)
-    say("⑤ 已保存持久化重连")
+    ports = usbip_imported_ports()
+    if ports:
+        run([str(USBIP), "port", "--stash", *[str(p) for p in ports]], timeout=10)
+        say("⑤ 已保存持久化重连")
     return server
 
 
@@ -551,26 +604,32 @@ def is_virtual_printer(name):
 
 
 def wait_for_printer(before_names, timeout=30, say=LOG.info):
-    """Wait for Windows to create the printer queue after USB/IP attach."""
+    """Pick the Brother/AirUSB queue, waiting only when Windows still has to create it."""
+    def preferred(items):
+        hits = [p for p in items if "brother" in p["Name"].lower() or "airusb" in p["Name"].lower()]
+        return (hits or items or [None])[0]
+
+    # Re-install / reconnect: the queue may already exist from a previous attach,
+    # in which case there is nothing to wait for.
+    current = printers()
+    known = next((p for p in current if p["Name"] in before_names
+                  and ("brother" in p["Name"].lower() or "airusb" in p["Name"].lower())), None)
+    if known:
+        return known["Name"]
     deadline = time.time() + timeout
     announced = False
     while True:
         current = printers()
         new = [p for p in current if p["Name"] not in before_names]
-        preferred = [p for p in new if "brother" in p["Name"].lower() or "airusb" in p["Name"].lower()]
-        if preferred or new:
-            pick = (preferred or new)[0]["Name"]
-            return pick
+        pick = preferred(new)
+        if pick:
+            return pick["Name"]
         if time.time() >= deadline:
             break
         if not announced:
             say("→ 等待 Windows 识别打印机 ...")
             announced = True
         time.sleep(1.5)
-    # Fallback: an already-installed AirUSB/Brother queue (re-attach after reboot)
-    existing = [p for p in current if "airusb" in p["Name"].lower() or "brother" in p["Name"].lower()]
-    if existing:
-        return existing[0]["Name"]
     usable = [p for p in current if not is_virtual_printer(p["Name"])]
     return usable[0]["Name"] if usable else ""
 
@@ -771,12 +830,17 @@ def run_gui():
             b.configure(state="disabled")
 
         def wrapper():
+            lock = acquire_work_lock()
             try:
-                work()
+                if lock is None:
+                    status("另一个 AirUSB 安装/修复任务正在运行，请等它结束后再试。")
+                else:
+                    work()
             except Exception as exc:
                 LOG.exception("task failed")
                 status("失败：" + str(exc) + f"\n详细日志：{LOG_FILE}")
             finally:
+                release_work_lock(lock)
                 set_busy(False)
 
         threading.Thread(target=wrapper, daemon=True).start()
@@ -867,17 +931,28 @@ def main():
     if not is_admin():
         elevate()
         return
-    if "--install" in args:
-        report_cli(do_install(with_airprint="--no-airprint" not in args,
-                              server=opt_value(args, "--server")))
-        return
-    if "--attach" in args:
-        report_cli(f"已连接 AirUSB ({attach_board(opt_value(args, '--server'))})")
-        return
-    if "--uninstall" in args:
-        report_cli(uninstall_all(remove_driver="--remove-driver" in args))
-        return
-    run_gui()
+    lock = 0
+    if cli:
+        lock = acquire_work_lock()
+        if lock is None:
+            msg = "另一个 AirUSB 安装/修复任务正在运行，请等它结束后再试。"
+            LOG.warning("another AirUSB installer task holds the work lock")
+            report_cli(msg)
+            sys.exit(2)
+    try:
+        if "--install" in args:
+            report_cli(do_install(with_airprint="--no-airprint" not in args,
+                                  server=opt_value(args, "--server")))
+            return
+        if "--attach" in args:
+            report_cli(f"已连接 AirUSB ({attach_board(opt_value(args, '--server'))})")
+            return
+        if "--uninstall" in args:
+            report_cli(uninstall_all(remove_driver="--remove-driver" in args))
+            return
+        run_gui()
+    finally:
+        release_work_lock(lock)
 
 
 if __name__ == "__main__":
