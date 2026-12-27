@@ -1,7 +1,7 @@
 # AirUSB Windows restore: remove the AirPrint task, USB/IP attach/stash,
-# firewall rule and AirUSB printer share. Run from an elevated PowerShell.
-# The printer's Windows driver and the usbip-win2 driver are kept unless
-# -RemoveDriver is passed.
+# firewall rule, AirUSB printer share and the AirUSB RAW 9100 network queue.
+# Run from an elevated PowerShell. The printer's Windows driver and the
+# usbip-win2 driver are kept unless -RemoveDriver is passed.
 param(
     [switch]$RemoveDriver
 )
@@ -41,7 +41,7 @@ if (Test-Path $usbip) {
     Write-Host "  usbip.exe not installed, skipping."
 }
 
-Write-Host "[3/4] Removing firewall rule and AirUSB printer share ..."
+Write-Host "[3/4] Removing firewall rule, AirUSB printer share and network queue ..."
 & netsh advfirewall firewall delete rule "name=$ruleName" 2>$null | Out-Null
 Get-Printer -ErrorAction SilentlyContinue |
     Where-Object { $_.Shared -and $_.ShareName -eq "AirUSB" } |
@@ -49,6 +49,18 @@ Get-Printer -ErrorAction SilentlyContinue |
         Set-Printer -Name $_.Name -Shared $false
         Write-Host "  Unshared '$($_.Name)'"
     }
+Get-Printer -ErrorAction SilentlyContinue |
+    Where-Object { $_.PortName -eq "AirUSB_Board" } |
+    ForEach-Object {
+        Remove-Printer -Name $_.Name
+        Write-Host "  Removed network queue '$($_.Name)'"
+    }
+if (-not (Get-Printer -ErrorAction SilentlyContinue | Where-Object { $_.PortName -eq "AirUSB_Board" })) {
+    if (Get-PrinterPort -Name "AirUSB_Board" -ErrorAction SilentlyContinue) {
+        Remove-PrinterPort -Name "AirUSB_Board"
+        Write-Host "  Removed printer port 'AirUSB_Board'"
+    }
+}
 
 Write-Host "[4/4] USB/IP driver ..."
 if ($RemoveDriver) {

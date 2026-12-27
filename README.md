@@ -230,8 +230,20 @@ the installed printer drivers. Logs are written to
 "打开日志文件夹" button. (The exe is unsigned; Windows SmartScreen may ask you
 to choose "More info → Run anyway" on the first run.)
 
+**Network printing without borrowing the USB device.** While USB/IP attaches the
+printer to the PC, the board's own iPhone AirPrint/RAW services are blocked —
+the device cannot serve two hosts. **"网络打印：不占用 USB"** instead adds a
+Standard TCP/IP queue (RAW 9100) pointing straight at the board: the PC prints
+over the network, iPhone AirPrint keeps working, and jobs from both sides are
+simply serialized by the printer itself. Use the USB/IP modes only when you
+need PC scanning (a scan session borrows the device; "卸载 / 还原本机" returns
+it). `--uninstall` also removes the network queue and its `AirUSB_Board` port.
+The Windows test page printed through this path on the bench MFC-7420 while
+the board still served IPP on 631.
+
 For scripted use, `AirUSB-Setup.exe --install` (add `--no-airprint` for PC-only,
-`--server <ip>` for a specific board), `--attach` and `--uninstall` (add
+`--server <ip>` for a specific board), `--attach`, `--net-print` (add
+`--driver "Name"` to pick another installed driver) and `--uninstall` (add
 `--remove-driver` to also uninstall usbip-win2) run the same steps from an
 elevated prompt.
 

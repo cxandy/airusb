@@ -8,6 +8,7 @@ Modes:
     (no args)      GUI installer (elevates itself via UAC if needed)
     --install      silent install (must already be elevated)
     --attach       re-discover board and re-attach printer
+    --net-print    add a network printer queue (RAW 9100); no USB/IP, iPhone unaffected
     --uninstall    remove scheduled task, USB/IP attach, firewall rule and share
     --bridge       run the bundled AirPrint IPP/mDNS bridge (used by scheduled task)
 """
@@ -17,6 +18,7 @@ import hashlib
 import ipaddress
 import json
 import logging
+from logging.handlers import RotatingFileHandler
 import os
 import queue
 import re
@@ -33,6 +35,7 @@ BRIDGE_LOG_FILE = LOG_DIR / "bridge.log"
 TASK_NAME = "AirUSB AirPrint Bridge"
 FIREWALL_RULE = "AirUSB AirPrint (IPP 631)"
 SHARE_NAME = "AirUSB"
+NET_PORT_NAME = "AirUSB_Board"
 USBIP = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "USBip" / "usbip.exe"
 USBIP_UNINSTALL = USBIP.parent / "unins000.exe"
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -45,7 +48,7 @@ def base_dir():
 
 def log_setup():
     LOG_DIR.mkdir(parents=True, exist_ok=True)
-    handlers = [logging.FileHandler(LOG_FILE, encoding="utf-8")]
+    handlers = [RotatingFileHandler(LOG_FILE, maxBytes=1_000_000, backupCount=2, encoding="utf-8")]
     if sys.stderr is not None:
         handlers.append(logging.StreamHandler())
     logging.basicConfig(
@@ -558,6 +561,15 @@ def register_airprint_task(printer):
              "/SC", "ONLOGON", "/RL", "HIGHEST", "/F"], timeout=15)
     if r.returncode != 0:
         raise RuntimeError(f"创建 AirPrint 桥接计划任务失败：{(r.stderr or r.stdout).strip()}")
+    # A bridge must run for days: clear schtasks' default 72 h execution limit
+    # (it silently kills the AirPrint bridge after 3 days without a logon) and
+    # keep it running on battery power for laptops.
+    run(["powershell", "-NoProfile", "-Command", PS_UTF8 +
+         f"$t=Get-ScheduledTask -TaskName {ps_quote(TASK_NAME)} -ErrorAction SilentlyContinue; "
+         "if($t){$t.Settings.ExecutionTimeLimit='PT0S'; "
+         "$t.Settings.AllowStartIfOnBatteries=$true; "
+         "$t.Settings.DisallowStartIfOnBatteries=$false; "
+         "$t.Settings.StopIfGoingOnBatteries=$false; $t | Set-ScheduledTask}"], timeout=20)
     run(["schtasks", "/Run", "/TN", TASK_NAME], timeout=15)
     deadline = time.time() + 8
     while time.time() < deadline:
@@ -632,6 +644,191 @@ def wait_for_printer(before_names, timeout=30, say=LOG.info):
         time.sleep(1.5)
     usable = [p for p in current if not is_virtual_printer(p["Name"])]
     return usable[0]["Name"] if usable else ""
+
+
+def raw_port_open(server, timeout=3):
+    """Check whether the board accepts RAW/JetDirect connections on TCP 9100."""
+    try:
+        with socket.create_connection((server, 9100), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def board_model_name(server, wait=3.0):
+    """Best effort: read the printer model from the board's mDNS advertisement."""
+    try:
+        from zeroconf import Zeroconf, ServiceBrowser
+    except Exception:
+        LOG.warning("zeroconf unavailable; cannot read printer model from mDNS")
+        return None
+    found = []
+
+    class Listener:
+        def add_service(self, zc, type_, name):
+            try:
+                info = zc.get_service_info(type_, name, timeout=1500)
+                if info:
+                    found.append(info)
+            except Exception:
+                pass
+
+        def update_service(self, *a):
+            pass
+
+        def remove_service(self, *a):
+            pass
+
+    zc = None
+    try:
+        zc = Zeroconf()
+        ServiceBrowser(zc, ["_pdl-datastream._tcp.local.", "_ipp._tcp.local."], Listener())
+        time.sleep(wait)
+    except Exception:
+        return None
+    finally:
+        try:
+            if zc is not None:
+                zc.close()
+        except Exception:
+            pass
+    for info in found:
+        try:
+            if server not in [str(a) for a in info.parsed_addresses()]:
+                continue
+            props = {}
+            for k, v in (info.properties or {}).items():
+                key = k.decode("utf-8", "replace") if isinstance(k, bytes) else str(k)
+                val = v.decode("utf-8", "replace") if isinstance(v, bytes) else str(v or "")
+                props[key] = val
+            model = props.get("ty") or props.get("product")
+            if model:
+                return model.strip()
+        except Exception:
+            continue
+    return None
+
+
+def driver_installed(name):
+    r = run(["powershell", "-NoProfile", "-Command",
+             "if(Get-PrinterDriver -Name " + ps_quote(name) + " -ErrorAction SilentlyContinue){'yes'}"],
+            timeout=12)
+    return "yes" in (r.stdout or "")
+
+
+def net_driver(model, override=None):
+    """Pick an installed driver for the RAW 9100 network queue."""
+    if override:
+        return override
+    queues = printers()
+    for p in queues:
+        if model and model.lower() in str(p["Name"]).lower():
+            return p["DriverName"]
+    for p in queues:
+        if "brother" in str(p["Name"]).lower():
+            return p["DriverName"]
+    return "Brother Laser Leg Type1 Class Driver"
+
+
+def remove_net_print(say=LOG.info):
+    """Remove the RAW 9100 network queues and port created by --net-print."""
+    script = (PS_UTF8 +
+              "$qs=@(Get-Printer | Where-Object {$_.PortName -eq '" + NET_PORT_NAME + "'}); "
+              "$names=@($qs | ForEach-Object {$_.Name}); "
+              "$qs | ForEach-Object { Remove-Printer -Name $_.Name }; "
+              "if(@(Get-Printer | Where-Object {$_.PortName -eq '" + NET_PORT_NAME + "'}).Count -eq 0 "
+              "-and (Get-PrinterPort -Name '" + NET_PORT_NAME + "' -ErrorAction SilentlyContinue)) "
+              "{ Remove-PrinterPort -Name '" + NET_PORT_NAME + "' }; "
+              "$names | ConvertTo-Json -Compress")
+    r = run(["powershell", "-NoProfile", "-Command", script], timeout=25)
+    names = []
+    text = (r.stdout or "").strip()
+    if text:
+        try:
+            data = json.loads(text)
+            names = [data] if isinstance(data, str) else [x for x in data if isinstance(x, str)]
+        except ValueError:
+            pass
+    for name in names:
+        say(f"→ 已移除网络打印队列「{name}」")
+    return names
+
+
+def do_net_print(server=None, driver=None, status=None):
+    """Add a network printer queue (RAW 9100) without touching USB/IP.
+
+    The board keeps serving iPhone AirPrint while the PC prints over the
+    network; jobs are serialized by the board's owner arbitration. PC
+    scanning still needs the USB/IP borrow/return modes.
+    """
+    def say(msg):
+        LOG.info(msg)
+        if status:
+            status(msg)
+
+    if not is_admin():
+        raise RuntimeError("需要管理员权限")
+    say("1/3 发现 AirUSB 板子 ...")
+    if not server:
+        boards = discover_boards()
+        if len(boards) == 1:
+            server = boards[0]
+        elif len(boards) > 1:
+            raise RuntimeError(f"发现多台 AirUSB：{', '.join(boards)}，请用 --server 指定")
+        else:
+            raise RuntimeError("局域网内未发现 AirUSB 板子，请确认板子已连上同一 Wi-Fi")
+    alive, rssi = board_info(server)
+    say(f"2/3 板子 {server}：{'在线' if alive else 'Web 页面无响应'}"
+        + (f"，Wi-Fi {rssi} dBm" if rssi is not None else ""))
+    if not alive:
+        raise RuntimeError(f"板子无响应，请检查 http://{server}/")
+    if not raw_port_open(server):
+        raise RuntimeError(
+            f"板子 RAW 端口未开放（{server}:9100）。\n"
+            "可能原因：打印机正被 USB/IP 借用（PC 扫描 / 仅电脑模式），或正在打印其他任务。\n"
+            "请先点「卸载 / 还原本机」归还 USB，稍候后再试。")
+    model = board_model_name(server)
+    if model:
+        say(f"→ 从 mDNS 识别到打印机：{model}")
+    else:
+        say("→ 未识别到型号，队列将使用默认名称「AirUSB Printer」")
+    say("3/3 添加网络打印队列（RAW 9100，不占用 USB）...")
+    drv = net_driver(model, driver)
+    if not driver_installed(drv):
+        raise RuntimeError(
+            f"未找到打印驱动「{drv}」。\n"
+            "请先运行一次「一键安装」或「仅电脑打印 / 扫描」让 Windows 装好驱动，"
+            "或用 --driver 指定一个已安装的驱动名。")
+    # Create or refresh the printer port (the board IP may have changed).
+    r = run(["powershell", "-NoProfile", "-Command", PS_UTF8 +
+             "$p=Get-PrinterPort -Name " + ps_quote(NET_PORT_NAME) +
+             " -ErrorAction SilentlyContinue; if($p){$p.PrinterHostAddress}"], timeout=12)
+    host = (r.stdout or "").strip()
+    if host and host != server:
+        say(f"→ 板子 IP 已变化（{host} → {server}），重建网络端口 ...")
+        remove_net_print(say)
+        host = ""
+    if not host:
+        run(["powershell", "-NoProfile", "-Command",
+             "Add-PrinterPort -Name " + ps_quote(NET_PORT_NAME) +
+             " -PrinterHostAddress '" + server + "'"], timeout=15, check=True)
+    name = f"{model} (AirUSB)" if model else "AirUSB Printer"
+    r = run(["powershell", "-NoProfile", "-Command", PS_UTF8 +
+             "$q=Get-Printer -Name " + ps_quote(name) +
+             " -ErrorAction SilentlyContinue; if($q){$q.PortName}"], timeout=12)
+    if (r.stdout or "").strip() and (r.stdout or "").strip() != NET_PORT_NAME:
+        name += " (网络)"
+    run(["powershell", "-NoProfile", "-Command",
+         "if(-not (Get-Printer -Name " + ps_quote(name) + " -ErrorAction SilentlyContinue)) "
+         "{Add-Printer -Name " + ps_quote(name) + " -DriverName " + ps_quote(drv) +
+         " -PortName " + ps_quote(NET_PORT_NAME) + "}"], timeout=20, check=True)
+    say(f"→ 网络打印机「{name}」已就绪（{server}:9100 RAW）")
+    say("→ 板子原生 iPhone AirPrint 不受影响")
+    return ("网络打印添加成功！\n"
+            f"打印机：{name}\n"
+            f"地址：{server}:9100（RAW）\n"
+            "PC 扫描仍需借用 USB：点「一键安装」或「仅电脑打印 / 扫描」借用，"
+            "用完点「卸载 / 还原本机」归还。")
 
 
 def do_install(with_airprint=True, server=None, status=None):
@@ -719,8 +916,9 @@ def uninstall_all(remove_driver=False, status=None):
         say("→ 未安装 usbip-win2，跳过")
     kill_orphan_usbip(say)
 
-    say("③ 移除防火墙规则与打印机共享 ...")
+    say("③ 移除防火墙规则、打印机共享与网络打印队列 ...")
     remove_firewall_rule()
+    remove_net_print(say)
     for p in printers():
         shared_as = str(p.get("ShareName") or "")
         if p.get("Shared") and shared_as.lower() == SHARE_NAME.lower():
@@ -756,7 +954,7 @@ def run_bridge(argv):
     if not script.exists():
         raise RuntimeError(f"bridge script missing: {script}")
     LOG_DIR.mkdir(parents=True, exist_ok=True)
-    handlers = [logging.FileHandler(BRIDGE_LOG_FILE, encoding="utf-8")]
+    handlers = [RotatingFileHandler(BRIDGE_LOG_FILE, maxBytes=1_000_000, backupCount=2, encoding="utf-8")]
     if sys.stderr is not None:
         handlers.append(logging.StreamHandler())
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s",
@@ -868,13 +1066,19 @@ def run_gui():
         if not messagebox.askyesno(
                 "卸载 / 还原本机设置",
                 "将删除 AirPrint 自启动任务、断开 USB/IP 打印机连接、移除防火墙规则，"
-                "并取消 AirUSB 的打印机共享。\n\n"
+                "取消 AirUSB 的打印机共享，并删除 AirUSB 网络打印队列。\n\n"
                 "Windows 打印机驱动和 usbip-win2 驱动会保留。\n\n继续吗？"):
             return
 
         def work():
             status("开始还原本机设置 ...")
             status(uninstall_all(status=status))
+        run_task(work)
+
+    def netprint():
+        def work():
+            status("添加网络打印队列 ...")
+            status(do_net_print(status=status))
         run_task(work)
 
     def open_logs():
@@ -909,6 +1113,13 @@ def run_gui():
     b_uninstall.grid(row=0, column=2, sticky="ew", padx=(4, 0))
     action_buttons = [b_both, b_pc, b_reconnect, b_repair, b_uninstall]
 
+    buttons3 = tk.Frame(root)
+    buttons3.pack(fill="x", padx=14, pady=(0, 10))
+    b_net = tk.Button(buttons3, text="网络打印：不占用 USB，iPhone AirPrint 不受影响",
+                      font=(font, 10), command=netprint, height=2)
+    b_net.pack(fill="x")
+    action_buttons.append(b_net)
+
     footer = tk.Frame(root)
     footer.pack(fill="x", padx=14, pady=(0, 12))
     tk.Label(footer, text="日志：%LOCALAPPDATA%\\AirUSB", font=(font, 8), fg="#666666").pack(side="left")
@@ -925,7 +1136,7 @@ def main():
         i = args.index("--bridge")
         run_bridge(args[i + 1:])
         return
-    cli = any(flag in args for flag in ("--install", "--attach", "--uninstall"))
+    cli = any(flag in args for flag in ("--install", "--attach", "--uninstall", "--net-print"))
     if cli:
         attach_parent_console()
     if not is_admin():
@@ -946,6 +1157,10 @@ def main():
             return
         if "--attach" in args:
             report_cli(f"已连接 AirUSB ({attach_board(opt_value(args, '--server'))})")
+            return
+        if "--net-print" in args:
+            report_cli(do_net_print(server=opt_value(args, "--server"),
+                                    driver=opt_value(args, "--driver")))
             return
         if "--uninstall" in args:
             report_cli(uninstall_all(remove_driver="--remove-driver" in args))
