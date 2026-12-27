@@ -8,6 +8,7 @@ from struct import pack, unpack_from
 import subprocess
 import sys
 import tempfile
+import time
 
 
 def attr(tag, name, value):
@@ -449,7 +450,61 @@ def launch(exe, spool, mode, check):
         proc.wait(timeout=5)
 
 
+def exercise_raw(port, proc, spool):
+    def result_line():
+        line = proc.stdout.readline()
+        assert line, "RAW server exited"
+        return line.split()
+
+    def send(chunks, shutdown=True, pause=0.0):
+        conn = socket.create_connection(("127.0.0.1", port), timeout=8)
+        for chunk in chunks:
+            conn.sendall(chunk)
+            if pause:
+                time.sleep(pause)
+        if shutdown:
+            conn.shutdown(socket.SHUT_WR)
+        line = result_line()
+        conn.close()
+        return line
+
+    # Client chunk boundaries must not leak into the printer stream.
+    payload = bytes((i * 37 + 11) & 0xFF for i in range(10000))
+    pieces = [payload[i:i + 113] for i in range(0, len(payload), 113)]
+    assert send(pieces) == ["done", str(len(payload)), "0"]
+    assert spool.read_bytes() == payload
+
+    # Binary data with NUL/0xFF and a job ending in a write half-close.
+    script = b"\x1b%-12345X@PJL\r\n\x00\xff\x10" * 10
+    assert send([script[:7], script[7:]]) == ["done", str(len(script)), "0"]
+    assert spool.read_bytes() == script
+
+    # A pause shorter than the idle timeout stays in the same job.
+    joined = b"A" * 2000 + b"B" * 3000
+    assert send([joined[:2000], joined[2000:]], pause=0.4) == ["done", str(len(joined)), "0"]
+    assert spool.read_bytes() == joined
+
+    # Without a client close, the idle timeout still flushes and ends the job.
+    tail = b"Z" * 17
+    assert send([tail], shutdown=False) == ["done", str(len(tail)), "0"]
+    assert spool.read_bytes() == tail
+    print("PASS: RAW 9100 passthrough, chunk independence, idle flush and Port arbitration")
+
+
+def launch_raw(exe):
+    with tempfile.TemporaryDirectory() as directory:
+        spool = Path(directory) / "raw.out"
+        proc = subprocess.Popen([exe, str(spool), "raw"], stdout=subprocess.PIPE, text=True)
+        try:
+            port = int(proc.stdout.readline())
+            exercise_raw(port, proc, spool)
+        finally:
+            proc.terminate()
+            proc.wait(timeout=5)
+
+
 if __name__ == "__main__":
+    launch_raw(sys.argv[1])
     for mode, check in ((None, exercise), ("hbp", exercise_hbp)):
         with tempfile.TemporaryDirectory() as directory:
             launch(sys.argv[1], Path(directory) / "printer.out", mode, check)

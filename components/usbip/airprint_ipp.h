@@ -26,10 +26,14 @@ struct Printer {
   char uri[128]{};
   uint32_t generation{};
   PrinterKind kind{PrinterKind::Escpr};
+  bool airprint_supported{false};
 };
 
-// Only announce a printer if its own IEEE-1284 ID supports the converter.
+// Only announce a printer as AirPrint if its own IEEE-1284 ID supports the
+// converter. describe() fills the display fields for any printer, including
+// ones that only use RAW 9100.
 bool identify(const char *id, const char *hostname, const uint8_t mac[6], Printer &printer);
+void describe(const char *id, const char *hostname, const uint8_t mac[6], Printer &printer);
 struct FreeBuffer {
   void operator()(uint8_t *p) const { std::free(p); }
 };
@@ -43,11 +47,12 @@ struct RequestBody {
 
 enum class State : uint8_t { NONE = 0, PENDING = 3, PRINTING = 5, CANCELED = 7, ABORTED = 8, COMPLETED = 9 };
 
-// USB/IP imports and the print worker run on different tasks. Only a real
-// import takes ownership. A device-list query must never interrupt a job.
+// USB/IP imports, the IPP worker and the RAW 9100 worker run on different
+// tasks. Only a real job takes ownership. A device-list query must never
+// interrupt a job.
 class Port {
  public:
-  enum class Owner : uint8_t { IDLE, USBIP, PRINTER };
+  enum class Owner : uint8_t { IDLE, USBIP, PRINTER, RAW };
   bool available() const { return owner_.load() == Owner::IDLE; }
   bool claim(Owner user) {
     Owner idle = Owner::IDLE;
