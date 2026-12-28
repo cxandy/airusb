@@ -22,7 +22,8 @@ python3 -B "$T/test_usbip_connect.py"
 
 echo "== AirPrint, IPP and ESC/P-R on loopback"
 g++ -std=c++17 -O1 -Wall -Wextra -Werror -I "$C" "$T/airprint_host.cpp" \
-    "$C/airprint_http.cpp" "$C/airprint_ipp.cpp" "$C/airprint_raster.cpp" -o "$out/airprint_host"
+    "$C/airprint_http.cpp" "$C/airprint_ipp.cpp" "$C/airprint_raster.cpp" "$C/airprint_raw.cpp" \
+    -o "$out/airprint_host"
 python3 "$T/test_airprint.py" "$out/airprint_host"
 
 echo "== USB audio and sample conversion"

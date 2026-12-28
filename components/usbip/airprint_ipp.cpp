@@ -314,27 +314,31 @@ void capabilities(Response &r, const Printer &p, State state, bool online, uint3
   r.str(KEYWORD, "print-rendering-intent-default", "auto");
   r.keywords("print-scaling-supported", {"auto", "fit", "fill", "none"});
   r.str(KEYWORD, "print-scaling-default", "auto");
-  r.dpi("printer-resolution-supported", 300);
-  r.dpi({}, 360);
-  r.dpi("printer-resolution-default", 300);
-  View urf(URF), token = "urf-supported";
+  const bool hbp = p.kind == PrinterKind::Hbp;
+  r.dpi("printer-resolution-supported", hbp ? 600 : 300);
+  if (!hbp) r.dpi({}, 360);
+  r.dpi("printer-resolution-default", hbp ? 600 : 300);
+  View urf(hbp ? URF_HBP : URF), token = "urf-supported";
   while (!urf.empty()) {
     r.str(KEYWORD, token, next(urf, ','));
     token = {};
   }
-  r.dpi("pwg-raster-document-resolution-supported", 300);
-  r.dpi({}, 360);
-  r.keywords("pwg-raster-document-type-supported", {"sgray_8", "srgb_8"});
+  r.dpi("pwg-raster-document-resolution-supported", hbp ? 600 : 300);
+  if (!hbp) r.dpi({}, 360);
+  if (hbp) r.str(KEYWORD, "pwg-raster-document-type-supported", "sgray_8");
+  else r.keywords("pwg-raster-document-type-supported", {"sgray_8", "srgb_8"});
   char id[160];
-  snprintf(id, sizeof(id), "MFG:%s;MDL:%s;CMD:ESCPR1;", p.make, p.model);
+  if (hbp) snprintf(id, sizeof(id), "MFG:%s;MDL:%s;CMD:PJL,HBP;", p.make, p.model);
+  else snprintf(id, sizeof(id), "MFG:%s;MDL:%s;CMD:ESCPR1;", p.make, p.model);
   r.str(TEXT, "printer-device-id", id);
   r.str(KEYWORD, "sides-supported", "one-sided");
   r.str(KEYWORD, "sides-default", "one-sided");
   r.range("copies-supported", 1, 1);
   r.number(INTEGER, "copies-default", 1);
-  r.boolean("color-supported", true);
-  r.keywords("print-color-mode-supported", {"auto", "color", "monochrome"});
-  r.str(KEYWORD, "print-color-mode-default", "auto");
+  r.boolean("color-supported", !hbp);
+  if (hbp) r.keywords("print-color-mode-supported", {"auto", "monochrome"});
+  else r.keywords("print-color-mode-supported", {"auto", "color", "monochrome"});
+  r.str(KEYWORD, "print-color-mode-default", hbp ? "monochrome" : "auto");
   r.number(ENUM, "print-quality-supported", 4);
   r.number(ENUM, "print-quality-default", 4);
   r.number(ENUM, "orientation-requested-default", 3);
@@ -393,25 +397,57 @@ void job_attributes(Response &r, const Printer &p, int32_t id, State state) {
 }
 }  // namespace
 
-bool identify(const char *id, const char *hostname, const uint8_t mac[6], Printer &p) {
-  p = {};
-  bool escpr = false;
-  View fields(id);
+namespace {
+void parse_id(const char *id, Printer &p, bool *escpr, bool *hbp) {
+  if (escpr) *escpr = false;
+  if (hbp) *hbp = false;
+  View fields(id ? id : "");
   while (!fields.empty()) {
     View value = next(fields, ';');
     View name = next(value, ':');
     value = trim(value);
+    if (value.empty()) continue;
     if (equal(name, "MFG") || equal(name, "MANUFACTURER")) copy_field(p.make, value);
-    if (equal(name, "MDL") || equal(name, "MODEL")) copy_field(p.model, value);
-    if (equal(name, "CMD") || equal(name, "COMMAND SET"))
-      while (!value.empty()) if (equal(next(value, ','), "ESCPR1")) escpr = true;
+    else if (equal(name, "MDL") || equal(name, "MODEL")) copy_field(p.model, value);
+    else if ((escpr || hbp) && (equal(name, "CMD") || equal(name, "COMMAND SET"))) {
+      while (!value.empty()) {
+        View cmd = next(value, ',');
+        if (equal(cmd, "ESCPR1")) {
+          if (escpr) *escpr = true;
+        } else if (equal(cmd, "HBP")) {
+          if (hbp) *hbp = true;
+        }
+      }
+    }
   }
-  if (!escpr || strcasecmp(p.make, "EPSON") || !p.model[0]) return false;
-  if (!strncasecmp(p.model, p.make, strlen(p.make))) copy_field(p.description, p.model);
+}
+
+void finish_printer(Printer &p, const char *hostname, const uint8_t mac[6]) {
+  if (!p.model[0]) copy_field(p.model, View("USB Printer"));
+  if (!p.make[0] || !strncasecmp(p.model, p.make, strlen(p.make))) copy_field(p.description, View(p.model));
   else snprintf(p.description, sizeof(p.description), "%s %s", p.make, p.model);
   snprintf(p.uri, sizeof(p.uri), "ipp://%s.local:631/ipp/print", hostname);
   snprintf(p.uuid, sizeof(p.uuid), "urn:uuid:41757355-4200-3000-8000-%02x%02x%02x%02x%02x%02x",
            mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+}
+}  // namespace
+
+void describe(const char *id, const char *hostname, const uint8_t mac[6], Printer &p) {
+  p = {};
+  parse_id(id, p, nullptr, nullptr);
+  finish_printer(p, hostname, mac);
+}
+
+bool identify(const char *id, const char *hostname, const uint8_t mac[6], Printer &p) {
+  p = {};
+  bool escpr = false, hbp = false;
+  parse_id(id, p, &escpr, &hbp);
+  // HBP is Brother's host-based raster language (validated on the MFC-7420).
+  if (escpr && !strcasecmp(p.make, "EPSON") && p.model[0]) p.kind = PrinterKind::Escpr;
+  else if (hbp && p.make[0] && p.model[0]) p.kind = PrinterKind::Hbp;
+  else return false;
+  p.airprint_supported = true;
+  finish_printer(p, hostname, mac);
   return true;
 }
 

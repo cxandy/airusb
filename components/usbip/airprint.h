@@ -1,4 +1,4 @@
-// AirUSB, GPL-3.0. USB printer ownership, IPP discovery and print worker.
+// AirUSB, GPL-3.0. USB printer ownership, IPP/RAW discovery and print workers.
 #pragma once
 
 #include "airprint_ipp.h"
@@ -24,7 +24,10 @@ class Service : public Output {
   Service() = default;
   void serve_();
   void print_();
+  void print_raw_();
+  bool start_raw_(int fd, uint32_t generation);
   bool write_(const uint8_t *data, size_t size);
+  bool write_raw_(const uint8_t *data, size_t size);
 
   Port port_;
   Protocol protocol_;
@@ -34,10 +37,13 @@ class Service : public Output {
   uint8_t ep_{};
   uint32_t generation_{};
   bool server_started_{};
+  int raw_fd_{-1};
 
-  // Owned by the worker from start() through its final USB completion.
+  // Owned by one worker at a time (IPP or RAW) from start until its final USB
+  // completion. Port ownership keeps the workers mutually exclusive.
   RequestBody job_;
   uint32_t job_generation_{};
+  bool job_hbp_{};
   usb_transfer_t *bulk_{};
 };
 

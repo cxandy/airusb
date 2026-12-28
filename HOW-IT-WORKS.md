@@ -95,28 +95,46 @@ What the firmware does:
   the pipe (halting a running iso pipe crashed the board).
 
 
-## Direct printing with AirPrint
+## Direct printing with AirPrint and RAW 9100
 
-The AirPrint build reads the IEEE 1284 ID from the Epson printer interface
-at enumeration. When the ID reports ESCPR1 and that interface has a bulk OUT
-endpoint, AirUSB advertises `_ipp._tcp` and its `_universal` subtype. The
-endpoint check matters for combined printers and scanners.
+The AirPrint build reads the IEEE 1284 ID from the printer interface at
+enumeration. When that interface has a bulk OUT endpoint and the ID reports
+either Epson `ESCPR1` or Brother HBP (`CMD:PJL,HBP`), AirUSB advertises
+`_ipp._tcp` and its `_universal` subtype. For any such printer interface it
+also listens on TCP 9100 and advertises `_pdl-datastream._tcp` (`rp=raw`),
+even when the ID matches neither converter. The endpoint check matters for
+combined printers and scanners. The ID reader also tolerates the bogus length
+prefix returned by the Brother MFC-7420.
 
 1. The client queries `ipp://<hostname>.local:631/ipp/print`. The IPP reply
-   describes A4 media, printable margins, color spaces and resolutions.
+   and mDNS record describe only the attached printer: Epson color 300/360 dpi
+   with `URF=V1.4,CP1,W8,SRGB24,RS300-360,IS1`, or Brother HBP monochrome
+   600 dpi with `URF=W8,RS600`.
 2. The sender rasterizes its page and submits a Print-Job or a Create-Job
    followed by Send-Document. The HTTP reader handles chunked uploads and
    fixed lengths. It buffers the compressed document in PSRAM.
 3. The worker checks every raster row before touching USB. A second pass
-   crops the margins, scales the page to 360 dpi, expands grayscale to RGB
-   and skips white rows. It selects compressed or raw ESC/P-R data per row
-   and sends it in blocks of up to 4096 bytes.
+   produces the printer stream and sends it in chunks of up to 4096 bytes:
+   - ESC/P-R: crops margins, scales to 360 dpi, expands grayscale to RGB,
+     skips white rows and selects compressed or raw data per row.
+   - Brother HBP: maps A4 to 600 dpi (300/360 dpi is nearest-neighbour
+     scaled), crops the brlaser printable window of 4832×6816 pixels at
+     x=64, y=133, dithers to 1-bit with a 4×4 Bayer matrix and encodes rows
+     as absolute/delta values in blocks of at most 64 lines (604 bytes per
+     row, 16350-byte block cap) with the validated PJL header and footer.
 4. The IPP task handles status queries while the worker is printing. The job
    completes after the last USB write. A failed transfer aborts it. A device
    generation number prevents a stale job from continuing on a new printer.
 
-USB/IP imports and the printer worker claim the same port. Checking the
-device list takes no ownership and leaves any active transfers alone.
+A RAW 9100 job bypasses the raster converters. Its worker streams the bytes
+received on the TCP connection straight to the printer's bulk OUT endpoint in
+writes of at most 4096 bytes, so RAM use stays constant regardless of job
+size. Client EOF, a 30 s gap with no data, or a USB/generation failure ends
+the job; the channel is unidirectional and never reads the bulk IN endpoint.
+
+USB/IP imports, the IPP worker and the RAW worker claim the same port. An
+active job of one kind rejects the other two; checking the device list takes
+no ownership and leaves any active transfers alone.
 
 ## Direct audio with AirPlay 1
 
