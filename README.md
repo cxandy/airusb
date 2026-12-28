@@ -128,7 +128,8 @@ board's web page (`http://airusb-XXXXXX.local/`).
 
 When the board is online, it appears as `airusb-XXXXXX.local`, where XXXXXX is
 the end of its MAC address. Open `http://airusb-XXXXXX.local/` for the
-ESPHome status page (uptime, Wi-Fi signal, restart, USB port power).
+ESPHome status page (uptime, Wi-Fi signal, restart, USB port power). The web UI
+is embedded in the firmware, so the page works on a LAN without internet access.
 
 GitHub Actions builds the generic firmware on every push to `main`, publishes
 `firmware-latest`, and on `vX.Y.Z` tags creates a versioned release with
@@ -242,15 +243,42 @@ from the `firmware-latest` release, unzip it, and double-click `AirUSB-Setup.exe
 installer and the iPhone AirPrint bridge, asks for administrator permission once,
 finds the AirUSB board on the LAN automatically, attaches the printer, makes the
 connection persistent, and registers the AirPrint bridge to start at logon.
-Pick **"一键安装（电脑 + iPhone）"** or **"仅电脑打印 / 扫描"** — no IP address
-or command line required. (The exe is unsigned; Windows SmartScreen may ask you
+Pick **"一键安装（电脑 + iPhone）"** or **"仅电脑打印 / 扫描"** (the latter skips
+printer sharing, the firewall rule and the bridge task) — no IP address or
+command line required. The installer bundles usbip-win2 for both x64 and ARM64.
+**"重新连接打印机"** re-runs discovery and attach; **"重新枚举 / 修复连接"**
+additionally power-cycles the board's USB-A port and reboots it when the printer
+is not enumerated. **"卸载 / 还原本机"** removes the bridge task, USB/IP attach
+and persistent reconnect, firewall rule and `AirUSB` share again, while keeping
+the installed printer drivers. Logs are written to
+`%LOCALAPPDATA%\AirUSB\setup.log` and `bridge.log`; the GUI has an
+"打开日志文件夹" button. (The exe is unsigned; Windows SmartScreen may ask you
 to choose "More info → Run anyway" on the first run.)
+
+**Network printing without borrowing the USB device.** While USB/IP attaches the
+printer to the PC, the board's own iPhone AirPrint/RAW services are blocked —
+the device cannot serve two hosts. **"网络打印：不占用 USB"** instead adds a
+Standard TCP/IP queue (RAW 9100) pointing straight at the board: the PC prints
+over the network, iPhone AirPrint keeps working, and jobs from both sides are
+simply serialized by the printer itself. Use the USB/IP modes only when you
+need PC scanning (a scan session borrows the device; "卸载 / 还原本机" returns
+it). `--uninstall` also removes the network queue and its `AirUSB_Board` port.
+The modes can be switched in either order: USB/IP mode always shares and
+bridges the USB queue and unshares the network queue automatically, so both
+queues can coexist on the PC. The Windows test page printed through this path
+on the bench MFC-7420 while the board still served IPP on 631.
+
+For scripted use, `AirUSB-Setup.exe --install` (add `--no-airprint` for PC-only,
+`--server <ip>` for a specific board), `--attach`, `--net-print` (add
+`--driver "Name"` to pick another installed driver) and `--uninstall` (add
+`--remove-driver` to also uninstall usbip-win2) run the same steps from an
+elevated prompt.
 
 `tools/windows/` also contains the individual pieces for manual or ARM64 setups:
 
 - `USBip-0.9.8.1-x64.exe` / `USBip-0.9.8.1-arm64.exe` (signed upstream installers)
 - `LICENSE-usbip-win2.txt`, `SHA256SUMS.txt`
-- `install-and-attach.ps1`, `discover-airusb.ps1` (PowerShell setup and LAN discovery)
+- `install-and-attach.ps1`, `discover-airusb.ps1`, `uninstall-airusb.ps1` (PowerShell setup, LAN discovery and restore)
 - `start-airprint-bridge.ps1`, `airprint-bridge.py`, `requirements-airprint.txt` (AirPrint bridge)
 - `airusb-setup.py`, `build-installer.ps1` (source and build script for the standalone installer)
 
@@ -259,6 +287,8 @@ in an elevated PowerShell, run `.\tools\windows\install-and-attach.ps1`. It
 scans the local network for a USB/IP server on port 3240 (optionally pass
 `-Server <ip-or-hostname>`), installs usbip-win2 silently, attaches bus `1-1`,
 and stashes port 1 so the printer reconnects automatically after a reboot.
+To undo a manual install, run `.\tools\windows\uninstall-airusb.ps1` from an
+elevated PowerShell (add `-RemoveDriver` to also uninstall usbip-win2).
 
 **Manual steps** (also from an elevated terminal, since attaching installs a
 kernel driver):

@@ -115,6 +115,10 @@ external_components:
 
 web_server:
   port: 80
+  # Embed the web UI in the firmware. Without this the page is only a shell
+  # that loads www.js from https://oi.esphome.io, so it stays blank on a LAN
+  # without internet access.
+  local: true
 
 # On first boot (or when no Wi-Fi network is saved), the board creates an open
 # "AirUSB Setup" access point and the captive portal lets you pick a 2.4 GHz
