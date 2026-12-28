@@ -10,11 +10,19 @@ function Find-AirUSBBoards([int]$WaitMs = 1200) {
         Select-Object -First 1
     if (-not $local) { return @() }
 
-    $prefix = ($local.IPAddress -split '\.')[0..2] -join '.'
+    # Use the real prefix length when it is /24../30, otherwise fall back to /24
+    # around the local address, and cap the scan at 254 hosts.
+    $prefix = if ($local.PrefixLength -ge 24 -and $local.PrefixLength -le 30) { [int]$local.PrefixLength } else { 24 }
+    $octets = $local.IPAddress.Split('.') | ForEach-Object { [uint32]$_ }
+    $ipNum = ($octets[0] -shl 24) -bor ($octets[1] -shl 16) -bor ($octets[2] -shl 8) -bor $octets[3]
+    $count = [uint32]([math]::Pow(2, 32 - $prefix))
+    $start = [uint32]([math]::Floor($ipNum / $count) * $count)
+
     $pending = New-Object 'System.Collections.Generic.List[object]'
-    foreach ($n in 1..254) {
-        $ip = "$prefix.$n"
-        if ($ip -eq $local.IPAddress) { continue }
+    for ($i = 1; $i -lt $count - 1; $i++) {
+        $n = [uint32]($start + $i)
+        if ($n -eq $ipNum) { continue }
+        $ip = "{0}.{1}.{2}.{3}" -f (($n -shr 24) -band 0xFF), (($n -shr 16) -band 0xFF), (($n -shr 8) -band 0xFF), ($n -band 0xFF)
         $client = New-Object System.Net.Sockets.TcpClient
         try {
             $async = $client.BeginConnect($ip, 3240, $null, $null)

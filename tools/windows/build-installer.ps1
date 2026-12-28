@@ -1,4 +1,5 @@
-# Build the self-contained AirUSB-Setup-x64.exe (maintainers only; needs PyInstaller + PyMuPDF + Pillow + pywin32 + zeroconf).
+# Build the self-contained AirUSB-Setup-x64.zip (maintainers only; needs
+# PyInstaller + PyMuPDF + Pillow + pywin32 + zeroconf + psutil).
 $ErrorActionPreference = "Stop"
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 Push-Location $here
@@ -6,7 +7,9 @@ try {
     python -m PyInstaller --noconfirm --clean --onedir --windowed `
         --name "AirUSB-Setup" `
         --add-data "airprint-bridge.py;." `
+        --add-data "SHA256SUMS.txt;." `
         --add-binary "USBip-0.9.8.1-x64.exe;." `
+        --add-binary "USBip-0.9.8.1-arm64.exe;." `
         --hidden-import "pymupdf" `
         --hidden-import "PIL" --hidden-import "PIL.Image" `
         --hidden-import "win32gui" --hidden-import "win32print" --hidden-import "win32con" `
