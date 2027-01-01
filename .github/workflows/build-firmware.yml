@@ -104,6 +104,7 @@ jobs:
           import yaml
 
           yaml.SafeLoader.add_constructor("!secret", lambda loader, node: loader.construct_scalar(node))
+          yaml.SafeLoader.add_constructor("!lambda", lambda loader, node: loader.construct_scalar(node))
           cfg = yaml.safe_load(Path("config_dump.yaml").read_text())
           name = "${{ matrix.config }}".removesuffix(".yaml") + "-" + cfg["esp32"]["variant"].lower()
           ota_src = next(Path(".esphome/build").glob("**/firmware.ota.bin"))
