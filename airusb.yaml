@@ -9,6 +9,17 @@ substitutions:
   # can power-cycle ("replug") a device that got stuck after a dropped session.
   vbus_gpio: "4"
 
+  # Optional hardware status LED: single-color LED, active high
+  # (GPIO -> current-limiting resistor -> LED -> GND).
+  status_led_gpio: "18"
+
+  # Restart button wired to GND on GPIO0 (the ESP32-S3 BOOT strapping pin,
+  # internal pull-up enabled): hold for restart_hold_time, then release to
+  # restart. Releasing earlier does nothing. Holding the button while powering
+  # on still enters ROM download mode, as on any ESP32-S3 board.
+  restart_button_gpio: "0"
+  restart_hold_time: "3s"
+
 esphome:
   name: airusb
   friendly_name: "AirUSB"
@@ -142,6 +153,7 @@ mdns:
 
 # USB/IP server — starts once Wi-Fi is connected
 usbip:
+  id: usbip_server
   port: 3240
   vbus_pin: ${vbus_gpio}
   # usb_audio: true   # experimental: USB DACs / headsets (see README)
@@ -159,6 +171,7 @@ sensor:
 # One-shot diagnostic actions: press a button, no ON/OFF state to manage.
 button:
   - platform: restart
+    id: restart_device
     name: "Restart Device"
     entity_category: "diagnostic"
   - platform: template
@@ -168,6 +181,71 @@ button:
       - switch.turn_off: usb_a_vbus
       - delay: 2s
       - switch.turn_on: usb_a_vbus
+
+# Restart button on GPIO0 (BOOT strapping pin): active low, internal pull-up.
+# delayed_on only turns the filtered state on after the full hold time, so
+# on_press marks "release to restart" (status LED blinks rapidly) and
+# on_release - which only fires after the filtered state was on - restarts the
+# board. GPIO0 is high again by then, so the reset boots normally instead of
+# dropping into ROM download mode.
+binary_sensor:
+  - platform: gpio
+    id: restart_button
+    internal: true
+    pin:
+      number: ${restart_button_gpio}
+      mode:
+        input: true
+        pullup: true
+      inverted: true
+      # GPIO0 is the BOOT strapping pin by design; the firmware waits for
+      # release before restarting so normal resets never sample it low.
+      ignore_strapping_warning: true
+    filters:
+      - delayed_on: ${restart_hold_time}
+      - delayed_off: 100ms
+    on_press:
+      - logger.log: "Restart button held long enough; release to restart"
+    on_release:
+      - logger.log: "Restart button released after long press, restarting"
+      - button.press: restart_device
+
+# Status LED, active high: GPIO -> current-limiting resistor -> LED -> GND.
+output:
+  - platform: gpio
+    id: status_led_output
+    pin: ${status_led_gpio}
+
+# Status LED drive, sampled every 20 ms (highest priority first):
+#   rapid blink 6 Hz = restart button held long enough, release to restart
+#   slow blink 1 Hz  = Wi-Fi not connected (setup AP or reconnecting)
+#   fast blink 5 Hz  = USB data moving (USB/IP, AirPrint, RAW 9100)
+#   solid on         = Wi-Fi connected, idle (ready)
+interval:
+  - interval: 20ms
+    then:
+      - lambda: |-
+          const uint32_t now = millis();
+          bool on;
+          if (id(restart_button).state) {
+            on = (now % 160) < 80;
+          } else if (wifi::global_wifi_component == nullptr ||
+                     !wifi::global_wifi_component->is_connected()) {
+            on = (now % 1000) < 500;
+          } else if (id(usbip_server).is_printing(300)) {
+            on = (now % 200) < 100;
+          } else {
+            on = true;
+          }
+          static bool led_on = false;
+          if (on != led_on) {
+            led_on = on;
+            if (on) {
+              id(status_led_output).turn_on();
+            } else {
+              id(status_led_output).turn_off();
+            }
+          }
 
 # USB-A VBUS enable. Drives the load switch EN pin high at boot so the port
 # has power; the usbip component pulses it to replug a stuck device.
