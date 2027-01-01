@@ -42,6 +42,7 @@ the manufacturer's normal drivers.
 - 📡 **Discovery**: advertises itself over mDNS as `_usbip._tcp`; standard USB/IP on TCP 3240.
 - 🔄 **Over-the-air updates** through ESPHome OTA after the first flash.
 - 🛡️ **Self-healing**: stall recovery, stale-session takeover, optional VBUS power-cycle for a wedged device.
+- 💡 **Status LED and restart button**: an optional single-color LED shows Wi-Fi and USB activity, and a 3-second hold on a GPIO0 button restarts the board (see [Wiring](#wiring)).
 
 ## What makes it different
 
@@ -75,6 +76,8 @@ The commercial AirUSB device, built on this firmware, adds things that are not p
 - Optional: a USB load switch (SY6280, TPS2051, AP2553…) between 5 V and the
   socket's VBUS. It adds current limiting and lets the firmware power-cycle a
   stuck device.
+- Optional: a single-color status LED (3.3 V, with a series resistor) and a
+  momentary push button to GND for restarting the board by hand.
 
 ## Wiring
 
@@ -84,6 +87,24 @@ The commercial AirUSB device, built on this firmware, adds things that are not p
 | D− (pin 2)   | GPIO19                                                         |
 | D+ (pin 3)   | GPIO20                                                         |
 | GND (pin 4)  | GND                                                            |
+
+| Optional part | Connection                                                      |
+|---------------|-----------------------------------------------------------------|
+| Status LED    | GPIO18 → 330 Ω–1 kΩ → LED anode; LED cathode → GND (high = on)  |
+| Restart button | GPIO0 → button → GND (internal pull-up; low = pressed)         |
+
+The status LED is enabled by default on GPIO18 (`status_led_gpio`): solid while
+Wi-Fi is connected and idle, slow blink (1 Hz) while Wi-Fi is not connected
+(setup AP or reconnecting), fast blink (5 Hz) while USB data is moving
+(USB/IP, AirPrint, RAW 9100), and a rapid blink (6 Hz) once the restart button
+has been held long enough. The button uses `restart_button_gpio` (default
+`0`): hold it for `restart_hold_time` (default `3 s`) and release to restart;
+releasing earlier does nothing. GPIO0 is also the ESP32-S3 BOOT strapping pin,
+so holding the button while powering on still enters ROM download mode (used
+for the first serial flash); the firmware waits for release before restarting,
+so the reset boots normally. If a part is not fitted, simply leave that pin
+unconnected; custom boards can change the pin or hold time by overriding these
+substitutions in their own YAML.
 
 Keep D+/D− short and twisted together. GPIO19/20 are the S3's native USB
 pins, so the board's native "USB" connector can't be used for anything else
@@ -306,7 +327,7 @@ kernel driver):
 
 Only one PC can use the board at a time. If a job hangs, check `usbip port`,
 detach and re-attach, or press the **USB-A Port Replug** / **Restart Device** buttons
-on the board's web page.
+on the board's web page (or hold the GPIO0 restart button for 3 seconds and release).
 
 ### Print from iPhone / iPad (AirPrint via the Windows PC)
 
